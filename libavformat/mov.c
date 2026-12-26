@@ -9498,8 +9498,10 @@ static int cenc_filter(MOVContext *mov, MOVStreamContext *sc, AVPacket *pkt,
         if (!sc->cenc.default_is_protected)
             return 0;
         if (sc->cenc.per_sample_iv_size) {
-            av_log(mov->fc, AV_LOG_ERROR, "Missing per-sample encryption IV\n");
-            return AVERROR_INVALIDDATA;
+            if (mov->decryption_keys || mov->decryption_default_key) {
+                av_log(mov->fc, AV_LOG_ERROR, "Missing per-sample encryption IV\n");
+                return AVERROR_INVALIDDATA;
+            }
         }
         encrypted_sample = sc->cenc.default_encrypted_sample;
     }
