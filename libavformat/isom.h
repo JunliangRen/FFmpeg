@@ -45,8 +45,39 @@ extern const AVCodecTag ff_codec_movaudio_tags[];
 extern const AVCodecTag ff_codec_movsubtitle_tags[];
 extern const AVCodecTag ff_codec_movdata_tags[];
 
-int ff_mov_iso639_to_lang(const char lang[4], int mp4);
+#define MOV_LANG_UND 0x55c4 /* packed "und" */
+
+/**
+ * Pack a lowercase ISO 639-1 or ISO 639-2 code as ISO 639-2/T.
+ *
+ * @return the packed 15-bit code, or -1 if the input cannot be packed.
+ */
+int ff_mov_pack_lang(const char lang[4]);
+
+/**
+ * Map a Macintosh or packed language code to ISO 639-2/B when known.
+ *
+ * @param to receives the null-terminated three-letter code, or an empty string.
+ * @return 1 if the code was mapped or unpacked, or 0 otherwise.
+ */
 int ff_mov_lang_to_iso639(unsigned code, char to[4]);
+
+#define FF_AMR_CONFIG_ATOM_SIZE 17
+
+int ff_amr_write_config_atom(AVIOContext *pb,
+                             enum AVCodecID codec_id,
+                             int quicktime);
+
+/**
+ * Check that an AMR packet holds one RFC 4867 frame per channel.
+ * The MOV muxer historically allows a short final AMR-NB frame.
+ *
+ * @return 0 on success, AVERROR_INVALIDDATA for a missing or invalid frame,
+ *         or AVERROR_PATCHWELCOME if more data follows the frame block.
+ */
+int ff_amr_check_frame_block(enum AVCodecID codec_id,
+                             const uint8_t *buf, int size,
+                             int channels);
 
 struct AVAESCTR;
 
@@ -149,9 +180,8 @@ typedef struct MOVFragmentStreamInfo {
     int64_t first_tfra_pts;
     int64_t tfdt_dts;
     int64_t next_trun_dts;
-    // Index of the first sample/trun in the fragment.
+    // Index of the first sample in the fragment.
     int index_base;
-    int index_entry;
     MOVEncryptionIndex *encryption_index;
     int stsd_id; // current fragment stsd_id
 } MOVFragmentStreamInfo;
@@ -176,6 +206,15 @@ typedef struct MOVIndexRange {
     int64_t start;
     int64_t end;
 } MOVIndexRange;
+
+/**
+ * What a Vorbis sample description needs to read the decoded length of its
+ * packets.
+ */
+typedef struct MOVVorbisDescription {
+    struct AVVorbisParseContext *parse;
+    uint32_t sample_rate; ///< from the identification header
+} MOVVorbisDescription;
 
 typedef struct MOVStreamContext {
     AVIOContext *pb;
@@ -217,6 +256,7 @@ typedef struct MOVStreamContext {
     int time_scale;
     int64_t time_offset;  ///< time offset of the edit list entries
     int64_t min_corrected_pts;  ///< minimum Composition time shown by the edits excluding empty edits.
+    int stbl_index_entries; ///< initial index entries, after applying edits
     int current_sample;
     int64_t current_index;
     MOVIndexRange* index_ranges;
@@ -253,6 +293,7 @@ typedef struct MOVStreamContext {
     int *open_key_samples;
     int open_key_samples_count;
     uint32_t min_sample_duration;
+    int stored_time_scale; ///< best_fit_ts: time scale the sample table was moved from, 0 if it was not
 
     int nb_frames_for_fps;
     int64_t duration_for_fps;
@@ -262,6 +303,11 @@ typedef struct MOVStreamContext {
     int *extradata_size;
     int last_stsd_index;
     int stsd_count;
+    /** for each sample description, to read the length of Vorbis packets */
+    MOVVorbisDescription *vorbis;
+    int64_t vorbis_next_index; ///< next media sample for which block history applies
+    int stsd_gama_trc;  ///< transfer from the gama atom of the sample description being read
+    int stsd_colr_trc;  ///< the colr atom of the sample description being read sets the transfer
     int stsd_version;
 
     int32_t *display_matrix;
@@ -282,6 +328,9 @@ typedef struct MOVStreamContext {
     struct {
         struct AVAESCTR* aes_ctr;
         struct AVAES *aes_ctx;
+        MOVFragmentStreamInfo **sample_frags; ///< fragment of each indexed sample
+        unsigned int sample_frags_allocated_size;
+        int default_is_protected;
         unsigned int per_sample_iv_size;  // Either 0, 8, or 16.
         AVEncryptionInfo *default_encrypted_sample;
         MOVEncryptionIndex *encryption_index;
@@ -289,7 +338,14 @@ typedef struct MOVStreamContext {
 
     struct IAMFDemuxContext *iamf;
     int iamf_stream_offset;
+    struct HEIFItemExtent *heif_extents;
+    int nb_heif_extents;
 } MOVStreamContext;
+
+typedef struct HEIFItemExtent {
+    int64_t offset;
+    int64_t length;
+} HEIFItemExtent;
 
 typedef struct HEIFItemRef {
     uint32_t type;
@@ -306,8 +362,8 @@ typedef struct HEIFItem {
     int flags;
     char *name;
     int item_id;
-    int64_t extent_length;
-    int64_t extent_offset;
+    HEIFItemExtent *extents;
+    int nb_extents;
     int width;
     int height;
     int rotation;
@@ -317,6 +373,7 @@ typedef struct HEIFItem {
     int is_gainmap;
     int is_alpha;
     int is_idat_relative;
+    int has_implied_length;  // last extent runs to the end of its container (ISO/IEC 14496-12 8.11.3.1)
     AVExifMetadata ifd;
     uint8_t *icc_profile;
     size_t icc_profile_size;
@@ -355,6 +412,7 @@ typedef struct MOVContext {
     unsigned int nb_chapter_tracks;
     int use_absolute_path;
     int ignore_editlist;
+    int best_fit_ts;
     int advanced_editlist;
     int advanced_editlist_autodisabled;
     int ignore_chapters;
@@ -398,6 +456,7 @@ typedef struct MOVContext {
     HEIFGroup *heif_group;
     int nb_heif_group;
     int64_t idat_offset;
+    int64_t idat_size;
     int interleaved_read;
     AVDictionary* decryption_keys;
     unsigned heif_icc_profile_items;
@@ -506,6 +565,9 @@ static inline enum AVCodecID ff_mov_get_lpcm_codec_id(int bps, int flags)
 #define MOV_MP4_TTML_TAG  MKTAG('s', 't', 'p', 'p')
 #define MOV_MP4_FPCM_TAG  MKTAG('f', 'p', 'c', 'm')
 #define MOV_MP4_IPCM_TAG  MKTAG('i', 'p', 'c', 'm')
+
+#define MOV_MP4_DJMD_TAG  MKTAG('d', 'j', 'm', 'd')
+#define MOV_MP4_DBGI_TAG  MKTAG('d', 'b', 'g', 'i')
 
 struct MP4TrackKindValueMapping {
     int         disposition;

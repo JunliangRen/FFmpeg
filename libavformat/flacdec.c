@@ -30,7 +30,7 @@
 #include "flac_picture.h"
 #include "internal.h"
 #include "rawdec.h"
-#include "oggdec.h"
+#include "libavformat/vorbis/comment.h"
 #include "replaygain.h"
 
 #define SEEKPOINT_SIZE 18
@@ -217,7 +217,7 @@ static int flac_read_header(AVFormatContext *s)
                 memcpy(tmp + 4, buffer, metadata_size);
                 st->codecpar->extradata_size = st->codecpar->extradata_size + 4 + metadata_size;
 
-                ret = ff_vorbis_comment(s, &s->metadata, buffer, metadata_size, 1);
+                ret = ff_vorbis_comment_read(s, &s->metadata, buffer, metadata_size, 1);
                 if (ret < 0) {
                     av_log(s, AV_LOG_WARNING, "error parsing VorbisComment metadata\n");
                 } else if (ret > 0) {

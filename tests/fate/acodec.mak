@@ -170,6 +170,18 @@ fate-acodec-s302m: CODEC = s302m
 fate-acodec-s302m: ENCOPTS = -af aresample=48000:tsf=s16p -strict -2
 fate-acodec-s302m: DECOPTS = -af aresample=44100:tsf=s16p
 
+FATE_ACODEC-FFPROBE-$(call ALLYES, MPEGTS_DEMUXER S302M_DECODER DOLBY_E_DECODER) += fate-acodec-ffprobe-s302m-20-dolbye-16
+fate-acodec-ffprobe-s302m-20-dolbye-16: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_entries stream=codec_name,sample_fmt,sample_rate,channel_layout \
+  -print_format compact -non_pcm_mode decode_copy -i $(TARGET_SAMPLES)/s302m/s302_20bits_DolbyE_16bits.ts
+
+FATE_ACODEC-FFPROBE-$(call ALLYES, MPEGTS_DEMUXER S302M_DECODER DOLBY_E_DECODER) += fate-acodec-ffprobe-s302m-20-dolbye-20
+fate-acodec-ffprobe-s302m-20-dolbye-20: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_entries stream=codec_name,sample_fmt,sample_rate,channel_layout \
+  -print_format compact -non_pcm_mode decode_copy -i $(TARGET_SAMPLES)/s302m/s302_20bits_DolbyE_20bits.ts
+
+FATE_ACODEC-FFPROBE-$(call ALLYES, MPEGTS_DEMUXER S302M_DECODER DOLBY_E_DECODER) += fate-acodec-ffprobe-s302m-24-dolbye-20
+fate-acodec-ffprobe-s302m-24-dolbye-20: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -show_entries stream=codec_name,sample_fmt,sample_rate,channel_layout \
+  -print_format compact -non_pcm_mode decode_copy -i $(TARGET_SAMPLES)/s302m/s302_24bits_DolbyE_20bits.ts
+
 FATE_ACODEC-$(call ENCDEC, WAVPACK, WV, ARESAMPLE_FILTER) += fate-acodec-wavpack
 fate-acodec-wavpack: FMT = wv
 fate-acodec-wavpack: CODEC = wavpack -compression_level 1
@@ -182,5 +194,26 @@ FATE_ACODEC += $(FATE_ACODEC-yes)
 
 $(FATE_ACODEC): tests/data/asynth-44100-2.wav
 
+FATE_SAMPLES_FFPROBE += $(FATE_ACODEC-FFPROBE-yes)
+
 FATE_AVCONV += $(FATE_ACODEC)
 fate-acodec: $(FATE_ACODEC)
+
+# Exercise encoder boundary cases without external samples.
+AUDIO_ENCODER_BOUNDARY_DEPS = LAVFI_INDEV SINE_FILTER ATRIM_FILTER \
+                              PCM_S16LE_DECODER FRAMECRC_MUXER PIPE_PROTOCOL
+
+FATE_AUDIO_ENCODER_BOUNDARY-$(call ALLYES, $(AUDIO_ENCODER_BOUNDARY_DEPS) PCM_DVD_ENCODER ARESAMPLE_FILTER) += fate-audio-enc-pcm-dvd-short-tail
+fate-audio-enc-pcm-dvd-short-tail: CMD = framecrc -auto_conversion_filters -f lavfi -i sine=r=48000 -af atrim=end_sample=171 -c:a pcm_dvd -sample_fmt s32
+
+FATE_AUDIO_ENCODER_BOUNDARY-$(call ALLYES, $(AUDIO_ENCODER_BOUNDARY_DEPS) TTA_ENCODER) += fate-audio-enc-tta-one-sample
+fate-audio-enc-tta-one-sample: CMD = framecrc -f lavfi -i sine=r=44100 -af atrim=end_sample=1 -c:a tta
+
+FATE_AUDIO_ENCODER_BOUNDARY-$(call ALLYES, $(AUDIO_ENCODER_BOUNDARY_DEPS) ROQ_DPCM_ENCODER) += fate-audio-enc-roq-early-flush
+fate-audio-enc-roq-early-flush: CMD = framecrc -f lavfi -i sine=r=22050 -af atrim=end_sample=2205 -c:a roq_dpcm
+
+FATE_AUDIO_ENCODER_BOUNDARY-$(call ALLYES, $(AUDIO_ENCODER_BOUNDARY_DEPS) ADPCM_MS_ENCODER) += fate-audio-enc-adpcm-ms-mono-trellis
+fate-audio-enc-adpcm-ms-mono-trellis: CMD = framecrc -f lavfi -i sine=r=44100 -af atrim=end_sample=2036 -c:a adpcm_ms -trellis 5
+
+FATE_FFMPEG += $(FATE_AUDIO_ENCODER_BOUNDARY-yes)
+fate-acodec fate-audio-encoder-boundary: $(FATE_AUDIO_ENCODER_BOUNDARY-yes)

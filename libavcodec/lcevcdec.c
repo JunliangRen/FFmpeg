@@ -169,6 +169,17 @@ static int lcevc_flush_pictures(FFLCEVCContext *lcevc)
     return 0;
 }
 
+void ff_lcevc_flush(FFLCEVCContext *lcevc)
+{
+    if (!lcevc || lcevc->initialized != FF_LCEVCDEC_INIT)
+        return;
+
+    if (LCEVC_FlushDecoder(lcevc->decoder) != LCEVC_Success ||
+        LCEVC_SynchronizeDecoder(lcevc->decoder, 0) != LCEVC_Success ||
+        lcevc_flush_pictures(lcevc) < 0)
+        av_log(lcevc, AV_LOG_ERROR, "Failed to flush LCEVC decoder\n");
+}
+
 static int lcevc_send_frame(FFLCEVCFrame *frame_ctx, const AVFrame *in)
 {
     FFLCEVCContext *lcevc = frame_ctx->lcevc;
@@ -529,7 +540,7 @@ int ff_lcevc_parse_frame(FFLCEVCContext *lcevc, const AVFrame *frame,
     }
 
     ret = ff_cbs_lcevc_find_process_block(lcevc->cbc, lcevc->frag,
-                                          LCEVC_PAYLOAD_TYPE_GLOBAL_CONFIG, &block);
+                                          LCEVC_PAYLOAD_TYPE_GLOBAL_CONFIG, NULL, &block);
     if (ret < 0) {
         ret = 0;
         goto end;

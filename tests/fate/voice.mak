@@ -47,6 +47,24 @@ fate-g723_1-dec-7: CMD = framecrc -postfilter 1 -i $(TARGET_SAMPLES)/g723_1/dtx6
 FATE_G723_1 += fate-g723_1-dec-8
 fate-g723_1-dec-8: CMD = framecrc -postfilter 1 -i $(TARGET_SAMPLES)/g723_1/dtx63e.tco -af aresample
 
+FATE_G723_1 += fate-g723_1-dec-9
+fate-g723_1-dec-9: CMD = framecrc -postfilter 1 -i $(TARGET_SAMPLES)/g723_1/cng-erasures.tco -af aresample
+
+FATE_G723_1 += fate-g723_1-dec-10
+fate-g723_1-dec-10: CMD = framecrc -postfilter 0 -i $(TARGET_SAMPLES)/g723_1/cng-erasures.tco -af aresample
+
+FATE_G723_1 += fate-g723_1-dec-11
+fate-g723_1-dec-11: CMD = framecrc -postfilter 1 -i $(TARGET_SAMPLES)/g723_1/saturation.tco -af aresample
+
+FATE_G723_1 += fate-g723_1-dec-12
+fate-g723_1-dec-12: CMD = framecrc -postfilter 0 -i $(TARGET_SAMPLES)/g723_1/saturation.tco -af aresample
+
+FATE_G723_1 += fate-g723_1-dec-13
+fate-g723_1-dec-13: CMD = framecrc -postfilter 1 -i $(TARGET_SAMPLES)/g723_1/lost-start.tco -af aresample
+
+FATE_G723_1 += fate-g723_1-dec-14
+fate-g723_1-dec-14: CMD = framecrc -postfilter 0 -i $(TARGET_SAMPLES)/g723_1/lost-start.tco -af aresample
+
 FATE_VOICE-$(call FRAMECRC, G723_1, G723_1, ARESAMPLE_FILTER) += $(FATE_G723_1)
 fate-g723_1: $(FATE_G723_1)
 
@@ -87,12 +105,11 @@ fate-gsm: $(FATE_GSM-yes)
 FATE_VOICE-$(call PCM, QCP, QCELP, ARESAMPLE_FILTER) += fate-qcelp
 fate-qcelp: CMD = pcm -i $(TARGET_SAMPLES)/qcp/0036580847.QCP
 fate-qcelp: CMP = oneoff
-fate-qcelp: REF = $(SAMPLES)/qcp/0036580847.pcm
+fate-qcelp: REF = $(SAMPLES)/qcp/0036580847-is733.pcm
+fate-qcelp: FUZZ = 2
 
-FATE_VOICE-$(call PCM, WAV, TRUESPEECH) += fate-truespeech
-fate-truespeech: CMD = pcm -i $(TARGET_SAMPLES)/truespeech/a6.wav
-fate-truespeech: CMP = oneoff
-fate-truespeech: REF = $(SAMPLES)/truespeech/a6.pcm
+FATE_VOICE-$(call DEMDEC, WAV, TRUESPEECH, PCM_S16LE_ENCODER PCM_S16LE_MUXER) += fate-truespeech
+fate-truespeech: CMD = md5 -i $(TARGET_SAMPLES)/truespeech/a6.wav -bitexact -f s16le
 
 # This test reproduces a float-cast-overflow in the comfortnoise decoder
 # (cngdec.c) when fed with a 24-byte all-zero G.723.1 frame.

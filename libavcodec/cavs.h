@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "libavutil/attributes.h"
+#include "libavutil/common.h"
 #include "libavutil/frame.h"
 #include "libavutil/mem_internal.h"
 
@@ -204,6 +205,7 @@ typedef struct AVSContext {
     int pic_structure;
     int top_field_first;  ///< first coded field is the top one, clause 7.2.3
     int b_field_enhanced; ///< BFieldEnhanced of the picture, clause 9.9.1 b)
+    int p_field_skip;     ///< PFieldSkip of the picture, clause 9.9.1 a)
     int field;            ///< field of the current MB, 0 or 1, clause 3.24
     int field_mby;        ///< macroblock row of the current macroblock in it
     int skip_mode_flag;   ///< select between skip_count or one skip_flag per MB
@@ -219,6 +221,9 @@ typedef struct AVSContext {
     uint8_t *top_c_pred_mode;  ///< IntraChromaPredMode above, per column
     int loop_filter_disable;
     int alpha_offset, beta_offset;
+    int weighting_quant;    ///< weighting_quant_flag of the picture
+    int chroma_qp_delta[2]; ///< chroma_quant_param_delta of Cb and Cr
+    uint8_t wq_matrix[64];  ///< WeightingQuantMatrix8x8 (9.4.9), IDCT order
     int ref_flag;
     int mbx, mby, mbidx; ///< macroblock coordinates
     int flags;         ///< availability flags of neighbouring macroblocks
@@ -306,6 +311,16 @@ typedef struct AVSContext {
 
 extern const uint8_t     ff_cavs_chroma_qp[64];
 extern const uint8_t     ff_cavs_partition_flags[30];
+
+/**
+ * Chroma quantization parameter (9.6.1): table 61 indexed by CurrentQP plus
+ * the picture's chroma delta for @p plane (0 Cb, 1 Cr). The standard keeps
+ * the index in 0..63, but some streams exceed it, so clip.
+ */
+static inline int ff_cavs_chroma_qp_of(const AVSContext *h, int qp, int plane)
+{
+    return ff_cavs_chroma_qp[av_clip_uintp2(qp + h->chroma_qp_delta[plane], 6)];
+}
 
 /** mark block as using intra prediction */
 #define CAVS_DIR_MV   (cavs_vector){ 0, 0, 1, REF_DIR, 0 }

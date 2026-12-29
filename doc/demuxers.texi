@@ -305,6 +305,16 @@ Dictionary of 16-byte key ID => 16-byte key, both in hex, to decrypt files encry
 
 @end table
 
+@section dv
+
+When copying a DVCPRO50 recording whose second stereo pair starts late,
+set the input @option{probesize} and @option{analyzeduration} high enough to
+reach its first packet so that @option{-map} can select it.
+For raw DV output with all streams mapped from a seekable file, also use
+@option{-ss 0} before @option{-i} to return to the beginning after probing.
+To preserve the original embedded audio and slot layout in raw DV output,
+use @code{-map 0:v -c:v copy}.
+
 @section dvdvideo
 
 DVD-Video demuxer, powered by libdvdnav and libdvdread.
@@ -574,6 +584,9 @@ available in a metadata key named "variant_bitrate". It is unset when
 the stream is shared by variants with different bitrates. The value is
 always available in the corresponding program's metadata.
 
+The X-TIMESTAMP-MAP header of WebVTT subtitle segments is applied, so the
+cue times are on the timeline of the other renditions.
+
 It accepts the following options:
 
 @table @option
@@ -607,7 +620,8 @@ Enabled by default.
 
 @item http_multiple
 Use multiple HTTP connections for downloading HTTP segments.
-Enabled by default for HTTP/1.1 servers.
+Enabled by default for unencrypted segments on HTTP/1.1 servers.
+Set to 1 to also prefetch AES-128 segments whose key is already cached.
 
 @item http_seekable
 Use HTTP partial requests for downloading HTTP segments.
@@ -915,6 +929,34 @@ ffmpeg -i video_and_audio.mxf -eia608_extract 0 -i CC.mcc -c copy -map 0 -map 1 
 This retains all VANC data and inserts it into the output MXF file as a @code{SMPTE_436M_ANC} data stream.
 @end itemize
 
+@section matroska
+
+Matroska / WebM demuxer.
+
+@subsection Options
+
+@table @option
+@item best_fit_ts @var{bool}
+Fit the timestamps to the units of each stream, where the clock of the file
+is coarser than those units. The most common Matroska clock is a millisecond,
+which places a 48 kHz audio packet up to 24 samples away from its first
+sample.
+
+Audio tracks are moved to a sample time base and their timestamps are
+rebuilt from the packet lengths, which come from the codec for Opus and AAC
+and from the default duration of the track for the other codecs. A stored
+timestamp is followed wherever it departs from that count by more than its
+rounding. Streams whose units the clock already resolves, such as video at
+the usual frame rates, keep the clock of the file.
+
+Vorbis tracks, tracks stored in a compatibility or interleaved mode, tracks
+whose packets a parser re-times and tracks without a known sample rate or
+packet length also keep the clock of the file. The reason is logged at
+verbose level.
+
+Default is disabled.
+@end table
+
 @section mov/mp4/3gp
 
 Demuxer for Quicktime File Format & ISO/IEC Base Media File Format (ISO/IEC 14496-12 or MPEG-4 Part 12, ISO/IEC 15444-12 or JPEG 2000 Part 12).
@@ -942,6 +984,28 @@ to demuxing linearly from the beginning. Default is true.
 @item ignore_editlist
 Ignore any edit list atoms. The demuxer, by default, modifies the stream index to reflect the
 timeline described by the edit list. Default is false.
+
+@item best_fit_ts @var{bool}
+Fit audio timestamps to the packet length in samples when that length is
+known from the codec. For example, a muxer using a 48 kHz track clock for
+44.1 kHz AAC may round every 1024-sample packet to 1115 ticks. This
+accumulates about 6 ms of drift in 15 s.
+
+A packet duration within one track tick of the expected length is set to
+that length, even when the track clock equals the sample rate. Other
+durations are rescaled, with the rounding carried from one to the next. A
+short final packet on a clock that equals the sample rate keeps its exact
+duration. Edit list media times follow the packets they point into.
+
+Tracks with a repeated duration that converts to a different packet length
+keep the clock of the file. So do tracks whose packets a parser re-times,
+tracks with composition offsets or multiple sample descriptions, AAC tracks
+that may use implicit SBR, fragmented files, and non-seekable input.
+
+Ruling out fragments walks the movie header box once before its tracks are
+read, which may cost extra requests on network input.
+
+Default is disabled.
 
 @item advanced_editlist
 Modify the stream index to reflect the timeline described by the edit list. @code{ignore_editlist}
@@ -1148,6 +1212,28 @@ Note that the SCC format does not support all of the possible CC extensions
 that can be stored in RCWT (such as EIA-708).
 @end itemize
 
+@section sacd
+
+Super Audio CD (SACD) demuxer.
+
+It reads a disc image or a device. The multi channel and the 2-channel stereo
+version of a disc are programs with one audio stream each. The chapters are
+the tracks of the first program.
+
+Images with 2048 bytes per sector are detected automatically. Images that
+hold the raw sectors of 2064 bytes need the format to be forced with
+@code{-f sacd}, or a @option{formatprobesize} of at least 2M.
+
+@subsection Options
+
+@table @option
+@item area
+Select the audio area to read: @samp{all} (default), @samp{multichannel} or
+@samp{stereo}. The tracks of the two areas can differ, so select
+@samp{stereo} to get chapters that match the stereo mix. Opening the input
+fails if the disc does not have the selected area.
+@end table
+
 @section sbg
 
 SBaGen script demuxer.
@@ -1277,6 +1363,24 @@ WebP specification says that viewer applications are not required to
 use it. If @option{usebgcolor} is set to true, then the background
 color hint will be used, otherwise transparent black will be used for
 the background. Default value is false.
+@end table
+
+@section webvtt
+
+WebVTT subtitle demuxer.
+
+It accepts the following options:
+
+@table @option
+@item kind
+Set the kind of the track: @samp{subtitles} (default), @samp{captions},
+@samp{descriptions} or @samp{metadata}.
+
+@item timestamp_map
+Apply the @code{X-TIMESTAMP-MAP} header of HLS WebVTT segments to the cue
+timestamps, which moves them onto the MPEG-TS timeline of the other
+renditions, and use the 90 kHz MPEG-TS time base for the stream. Default
+value is false.
 @end table
 
 @c man end DEMUXERS

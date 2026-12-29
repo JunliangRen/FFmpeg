@@ -135,6 +135,7 @@ void sch_free(Scheduler **sch);
 
 int sch_start(Scheduler *sch);
 int sch_stop(Scheduler *sch, int64_t *finish_ts);
+int sch_is_stopping(const Scheduler *sch);
 
 /**
  * Wait until transcoding terminates or the specified timeout elapses.
@@ -284,6 +285,14 @@ int sch_add_mux_stream(Scheduler *sch, unsigned mux_idx);
  */
 void sch_mux_stream_buffering(Scheduler *sch, unsigned mux_idx, unsigned stream_idx,
                               size_t data_threshold, int max_packets);
+
+/**
+ * Set the timestamp offset (in AV_TIME_BASE_Q) that the upstream pipeline
+ * subtracted from this stream's packets. The scheduler adds it back when
+ * comparing DTS across streams for pacing. Defaults to 0 (streamcopy).
+ */
+void sch_mux_stream_set_dts_pacing_offset(Scheduler *sch, unsigned mux_idx,
+                                          unsigned stream_idx, int64_t offset);
 
 /**
  * Signal to the scheduler that the specified muxed stream is initialized and

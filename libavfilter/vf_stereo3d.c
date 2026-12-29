@@ -385,6 +385,10 @@ static int config_output(AVFilterLink *outlink)
             av_log(ctx, AV_LOG_ERROR, "width must be even\n");
             return AVERROR_INVALIDDATA;
         }
+        if (AV_CEIL_RSHIFT(inlink->w, desc->log2_chroma_w) & 1) {
+            av_log(ctx, AV_LOG_ERROR, "chroma width must be even\n");
+            return AVERROR_INVALIDDATA;
+        }
         break;
     case INTERLEAVE_ROWS_LR:
     case INTERLEAVE_ROWS_RL:
@@ -394,6 +398,10 @@ static int config_output(AVFilterLink *outlink)
     case ABOVE_BELOW_RL:
         if (inlink->h & 1) {
             av_log(ctx, AV_LOG_ERROR, "height must be even\n");
+            return AVERROR_INVALIDDATA;
+        }
+        if (AV_CEIL_RSHIFT(inlink->h, desc->log2_chroma_h) & 1) {
+            av_log(ctx, AV_LOG_ERROR, "chroma height must be even\n");
             return AVERROR_INVALIDDATA;
         }
         break;
@@ -576,6 +584,11 @@ static int config_output(AVFilterLink *outlink)
         return AVERROR(EINVAL);
     }
 
+    if (s->out.height == 2 * s->height && AV_CEIL_RSHIFT(s->out.height, desc->log2_chroma_h) & 1) {
+        av_log(ctx, AV_LOG_ERROR, "output chroma height must be even\n");
+        return AVERROR_INVALIDDATA;
+    }
+
     if (s->in.format == INTERLEAVE_COLS_LR || s->in.format == INTERLEAVE_COLS_RL) {
         if ((s->in.format & 1) != (s->out.format & 1)) {
             FFSWAP(int, s->in.row_left,   s->in.row_right);
@@ -726,6 +739,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *inpicref)
          s->in.format == ABOVE_BELOW_2_RL ||
          s->in.format == INTERLEAVE_ROWS_LR ||
          s->in.format == INTERLEAVE_ROWS_RL)) {
+        ileft  = iright = s->prev;
         oright = av_frame_clone(s->prev);
         oleft  = av_frame_clone(s->prev);
         if (!oright || !oleft) {
@@ -840,10 +854,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *inpicref)
     case HDMI:
         for (i = 0; i < s->nb_planes; i++) {
             int j, h = s->height >> ((i == 1 || i == 2) ? s->vsub : 0);
-            int b = (s->blanks) >> ((i == 1 || i == 2) ? s->vsub : 0);
+            int b = AV_CEIL_RSHIFT(s->blanks, (i == 1 || i == 2) ? s->vsub : 0);
 
             for (j = h; j < h + b; j++)
-                memset(oleft->data[i] + j * s->linesize[i], 0, s->linesize[i]);
+                memset(oleft->data[i] + j * oleft->linesize[i], 0, s->linesize[i]);
         }
         av_fallthrough;
     case SIDE_BY_SIDE_LR:
@@ -969,8 +983,9 @@ copy:
                 const int d1 = (s->in.format == INTERLEAVE_COLS_LR || s->in.format == INTERLEAVE_COLS_RL) && (s->in.format & 1) != (s->out.format & 1);
                 const int d2 = (s->in.format == INTERLEAVE_COLS_LR || s->in.format == INTERLEAVE_COLS_RL) ? !d1 : 0;
                 const int m = 1 + (s->in.format == INTERLEAVE_COLS_LR || s->in.format == INTERLEAVE_COLS_RL);
-                uint8_t *left  = ileft->data[i]  + ileft->linesize[i]  * y + s->in_off_left[i]  + d1 * s->pixstep[i];
-                uint8_t *right = iright->data[i] + iright->linesize[i] * y + s->in_off_right[i] + d2 * s->pixstep[i];
+                const int in_y = y / s->in.row_step * s->in.row_step;
+                uint8_t *left  = ileft->data[i]  + ileft->linesize[i]  * in_y + s->in_off_left[i]  + d1 * s->pixstep[i];
+                uint8_t *right = iright->data[i] + iright->linesize[i] * in_y + s->in_off_right[i] + d2 * s->pixstep[i];
                 int p, b;
 
                 if (s->out.format == CHECKERBOARD_RL && s->in.format != INTERLEAVE_COLS_LR && s->in.format != INTERLEAVE_COLS_RL)

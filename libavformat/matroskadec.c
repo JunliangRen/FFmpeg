@@ -57,6 +57,7 @@
 #include "libavcodec/flac.h"
 #include "libavcodec/itut35.h"
 #include "libavcodec/mpeg4audio.h"
+#include "libavcodec/opus/parse.h"
 #include "packet_internal.h"
 
 #include "avformat.h"
@@ -66,7 +67,7 @@
 #include "internal.h"
 #include "isom.h"
 #include "matroska.h"
-#include "oggdec.h"
+#include "libavformat/vorbis/comment.h"
 /* For ff_codec_get_id(). */
 #include "riff.h"
 #include "rmsipr.h"
@@ -290,6 +291,23 @@ typedef struct MatroskaTrack {
     AVStream *stream;
     int64_t end_timecode;
     int ms_compat;
+    /**
+     * best_fit_ts: the timestamps are in samples, rebuilt from the
+     * packet lengths, and the container's clock only places the first
+     * packet and the ones after a gap.
+     */
+    int exact_audio;
+    AVRational tick_tb;      ///< the container's clock for this track
+    /// samples per packet when fixed, 0 to read each packet
+    int packet_samples;
+    /// the rounding of the container's clock, in samples
+    int64_t ts_tolerance;
+    int64_t next_pts;        ///< where the next packet continues the last one
+    /// the timestamp of the first packet, in samples
+    int64_t grid_origin;
+    int grid_step;           ///< the length of the last packet
+    /// the packet lengths vary, so no grid places a packet after a seek
+    int grid_varies;
     int needs_decoding;
     uint64_t max_block_additional_id;
     EbmlList block_addition_mappings;
@@ -312,10 +330,18 @@ typedef struct MatroskaChapter {
     uint64_t start;
     uint64_t end;
     uint64_t uid;
+    uint64_t flag_hidden;
     char    *title;
 
     AVChapter *chapter;
 } MatroskaChapter;
+
+typedef struct MatroskaEdition {
+    uint64_t flag_hidden;
+    uint64_t flag_default;
+    uint64_t flag_ordered;
+    EbmlList chapters;
+} MatroskaEdition;
 
 typedef struct MatroskaIndexPos {
     uint64_t track;
@@ -402,7 +428,7 @@ typedef struct MatroskaDemuxContext {
     EbmlBin  date_utc;
     EbmlList tracks;
     EbmlList attachments;
-    EbmlList chapters;
+    EbmlList editions;
     EbmlList index;
     EbmlList tags;
     EbmlList seekhead;
@@ -422,6 +448,7 @@ typedef struct MatroskaDemuxContext {
     /* What to skip before effectively reading a packet. */
     int skip_to_keyframe;
     uint64_t skip_to_timecode;
+    AVRational skip_to_tb;   ///< time base of skip_to_timecode
 
     /* File has a CUES element, but we defer parsing until it is needed. */
     int cues_parsing_deferred;
@@ -433,6 +460,8 @@ typedef struct MatroskaDemuxContext {
     MatroskaCluster current_cluster;
 
     int is_webm;
+    /// fit timestamps to the units of each stream, where the clock is coarser
+    int best_fit_ts;
 
     /* WebM DASH Manifest live flag */
     int is_live;
@@ -450,7 +479,7 @@ typedef struct MatroskaDemuxContext {
 static EbmlSyntax ebml_syntax[3], matroska_segment[9], matroska_track_video_color[15], matroska_track_video[19],
                   matroska_track[33], matroska_track_encoding[6], matroska_track_encodings[2],
                   matroska_track_combine_planes[2], matroska_track_operation[2], matroska_block_addition_mapping[5], matroska_tracks[2],
-                  matroska_attachments[2], matroska_chapter_entry[9], matroska_chapter[6], matroska_chapters[2],
+                  matroska_attachments[2], matroska_chapter[9], matroska_edition[6], matroska_chapters[2],
                   matroska_index_entry[3], matroska_index[2], matroska_tag[3], matroska_tags[2], matroska_seekhead[2],
                   matroska_blockadditions[2], matroska_blockgroup[8], matroska_cluster_parsing[8];
 
@@ -666,32 +695,32 @@ static EbmlSyntax matroska_chapter_display[] = {
     { MATROSKA_ID_CHAPSTRING,  EBML_UTF8, 0, 0, offsetof(MatroskaChapter, title) },
     { MATROSKA_ID_CHAPLANG,    EBML_NONE },
     { MATROSKA_ID_CHAPCOUNTRY, EBML_NONE },
-    CHILD_OF(matroska_chapter_entry)
-};
-
-static EbmlSyntax matroska_chapter_entry[] = {
-    { MATROSKA_ID_CHAPTERTIMESTART,   EBML_UINT, 0, 0, offsetof(MatroskaChapter, start), { .u = AV_NOPTS_VALUE } },
-    { MATROSKA_ID_CHAPTERTIMEEND,     EBML_UINT, 0, 0, offsetof(MatroskaChapter, end),   { .u = AV_NOPTS_VALUE } },
-    { MATROSKA_ID_CHAPTERUID,         EBML_UINT, 0, 0, offsetof(MatroskaChapter, uid) },
-    { MATROSKA_ID_CHAPTERDISPLAY,     EBML_NEST, 0, 0,                        0,         { .n = matroska_chapter_display } },
-    { MATROSKA_ID_CHAPTERFLAGHIDDEN,  EBML_NONE },
-    { MATROSKA_ID_CHAPTERFLAGENABLED, EBML_NONE },
-    { MATROSKA_ID_CHAPTERPHYSEQUIV,   EBML_NONE },
-    { MATROSKA_ID_CHAPTERATOM,        EBML_NONE },
     CHILD_OF(matroska_chapter)
 };
 
 static EbmlSyntax matroska_chapter[] = {
-    { MATROSKA_ID_CHAPTERATOM,        EBML_NEST, 0, sizeof(MatroskaChapter), offsetof(MatroskaDemuxContext, chapters), { .n = matroska_chapter_entry } },
+    { MATROSKA_ID_CHAPTERTIMESTART,   EBML_UINT, 0, 0, offsetof(MatroskaChapter, start), { .u = AV_NOPTS_VALUE } },
+    { MATROSKA_ID_CHAPTERTIMEEND,     EBML_UINT, 0, 0, offsetof(MatroskaChapter, end),   { .u = AV_NOPTS_VALUE } },
+    { MATROSKA_ID_CHAPTERUID,         EBML_UINT, 0, 0, offsetof(MatroskaChapter, uid) },
+    { MATROSKA_ID_CHAPTERDISPLAY,     EBML_NEST, 0, 0,                        0,         { .n = matroska_chapter_display } },
+    { MATROSKA_ID_CHAPTERFLAGHIDDEN,  EBML_UINT, 0, 0, offsetof(MatroskaChapter, flag_hidden), { .u = 0 } },
+    { MATROSKA_ID_CHAPTERFLAGENABLED, EBML_NONE },
+    { MATROSKA_ID_CHAPTERPHYSEQUIV,   EBML_NONE },
+    { MATROSKA_ID_CHAPTERATOM,        EBML_NONE },
+    CHILD_OF(matroska_edition)
+};
+
+static EbmlSyntax matroska_edition[] = {
+    { MATROSKA_ID_CHAPTERATOM,        EBML_NEST, 0, sizeof(MatroskaChapter), offsetof(MatroskaEdition, chapters), { .n = matroska_chapter } },
     { MATROSKA_ID_EDITIONUID,         EBML_NONE },
-    { MATROSKA_ID_EDITIONFLAGHIDDEN,  EBML_NONE },
-    { MATROSKA_ID_EDITIONFLAGDEFAULT, EBML_NONE },
-    { MATROSKA_ID_EDITIONFLAGORDERED, EBML_NONE },
+    { MATROSKA_ID_EDITIONFLAGHIDDEN,  EBML_UINT, 0, 0, offsetof(MatroskaEdition, flag_hidden),  { .u = 0 } },
+    { MATROSKA_ID_EDITIONFLAGDEFAULT, EBML_UINT, 0, 0, offsetof(MatroskaEdition, flag_default), { .u = 0 } },
+    { MATROSKA_ID_EDITIONFLAGORDERED, EBML_UINT, 0, 0, offsetof(MatroskaEdition, flag_ordered), { .u = 0 } },
     CHILD_OF(matroska_chapters)
 };
 
 static EbmlSyntax matroska_chapters[] = {
-    { MATROSKA_ID_EDITIONENTRY, EBML_NEST, 0, 0, 0, { .n = matroska_chapter } },
+    { MATROSKA_ID_EDITIONENTRY, EBML_NEST, 0, sizeof(MatroskaEdition), offsetof(MatroskaDemuxContext, editions), { .n = matroska_edition } },
     CHILD_OF(matroska_segment)
 };
 
@@ -1681,6 +1710,17 @@ static MatroskaTrack *matroska_find_track_by_num(MatroskaDemuxContext *matroska,
     return NULL;
 }
 
+static MatroskaTrack *matroska_find_track_by_stream(MatroskaDemuxContext *matroska,
+                                                   const AVStream *st)
+{
+    MatroskaTrack *tracks = matroska->tracks.elem;
+
+    for (int i = 0; i < matroska->tracks.nb_elem; i++)
+        if (tracks[i].stream == st)
+            return &tracks[i];
+    return NULL;
+}
+
 static int matroska_decode_buffer(uint8_t **buf, int *buf_size,
                                   MatroskaTrack *track)
 {
@@ -1879,14 +1919,17 @@ static void matroska_convert_tags(AVFormatContext *s)
                        i, tags[i].target.attachuid);
             }
         } else if (tags[i].target.chapteruid) {
-            MatroskaChapter *chapter = matroska->chapters.elem;
+            MatroskaEdition *edition = matroska->editions.elem;
             int found = 0;
-            for (j = 0; j < matroska->chapters.nb_elem; j++) {
-                if (chapter[j].uid == tags[i].target.chapteruid &&
-                    chapter[j].chapter) {
-                    matroska_convert_tag(s, &tags[i].tag,
-                                         &chapter[j].chapter->metadata, NULL);
-                    found = 1;
+            for (int k = 0; k < matroska->editions.nb_elem; k++) {
+                MatroskaChapter *chapter = edition[k].chapters.elem;
+                for (j = 0; j < edition[k].chapters.nb_elem; j++) {
+                    if (chapter[j].uid == tags[i].target.chapteruid &&
+                        chapter[j].chapter) {
+                        matroska_convert_tag(s, &tags[i].tag,
+                                             &chapter[j].chapter->metadata, NULL);
+                        found = 1;
+                    }
                 }
             }
             if (!found) {
@@ -2019,11 +2062,19 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
         for (j = 0; j < pos_list->nb_elem; j++) {
             MatroskaTrack *track = matroska_find_track_by_num(matroska,
                                                               pos[j].track);
-            if (track && track->stream)
+            if (track && track->stream) {
+                int64_t ts = index[i].time / index_scale;
+                // A cue holds the timestamp of its block before the codec
+                // delay, rounded on a best-fit track; the skip after a seek
+                // absorbs the rounding.
+                if (track->exact_audio)
+                    ts = av_rescale_q(ts, track->tick_tb,
+                                      track->stream->time_base);
+                ts = av_sat_sub64(ts, track->codec_delay_in_track_tb);
                 av_add_index_entry(track->stream,
                                    pos[j].pos + matroska->segment_start,
-                                   index[i].time / index_scale, 0, 0,
-                                   AVINDEX_KEYFRAME);
+                                   ts, 0, 0, AVINDEX_KEYFRAME);
+            }
         }
     }
 }
@@ -2183,7 +2234,7 @@ static int matroska_parse_flac(AVFormatContext *s,
             AVDictionary *dict = NULL;
             AVDictionaryEntry *chmask;
 
-            ff_vorbis_comment(s, &dict, p, block_size, 0);
+            ff_vorbis_comment_read(s, &dict, p, block_size, 0);
             chmask = av_dict_get(dict, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", NULL, 0);
             if (chmask) {
                 uint64_t mask = strtol(chmask->value, NULL, 0);
@@ -2912,8 +2963,7 @@ static int mka_parse_audio(MatroskaTrack *track, AVStream *st,
     if (track->codec_delay > 0) {
         par->initial_padding = av_rescale_q(track->codec_delay,
                                             (AVRational){1, 1000000000},
-                                            (AVRational){1, par->codec_id == AV_CODEC_ID_OPUS ?
-                                                            48000 : par->sample_rate});
+                                            (AVRational){1, par->sample_rate});
         sti->skip_samples = par->initial_padding;
     }
     if (track->seek_preroll > 0) {
@@ -2964,14 +3014,12 @@ static int mkv_parse_video_codec(MatroskaTrack *track, AVCodecParameters *par,
                    "mov FourCC not found %s.\n", av_fourcc2str(fourcc));
         if (track->codec_priv.size >= 86) {
             FFIOContext b;
-            unsigned bit_depth = AV_RB16(track->codec_priv.data + 82);
-            ffio_init_read_context(&b, track->codec_priv.data,
-                                   track->codec_priv.size);
-            if (ff_get_qtpalette(codec_id, &b.pub, track->palette)) {
-                bit_depth         &= 0x1F;
+
+            ffio_init_read_context(&b, track->codec_priv.data + 82,
+                                   track->codec_priv.size - 82);
+            if (ff_get_qtpalette(codec_id, &b.pub, &par->bits_per_coded_sample,
+                                 track->palette))
                 track->has_palette = 1;
-            }
-            par->bits_per_coded_sample = bit_depth;
         }
         par->codec_tag = fourcc;
         return 0;
@@ -3167,6 +3215,116 @@ static int mkv_parse_subtitle_codec(MatroskaTrack *track, AVStream *st,
     return 0;
 }
 
+static int mkv_trust_default_duration(const MatroskaTrack *track,
+                                      const AVCodecParameters *par)
+{
+    if (!track->default_duration)
+        return 0;
+    // If this is needed for more codecs, then add them here
+    if (track->audio.samplerate == 8000 && par->codec_id == AV_CODEC_ID_AC3 &&
+        (track->audio.samplerate != par->sample_rate || !par->frame_size))
+        return 0;
+    return 1;
+}
+
+/**
+ * Rebuild the timestamps of an audio track in samples, from the packet
+ * lengths, when the container's clock is coarser than a sample. The
+ * packet length comes from the codec where it is known from the packet or
+ * the stream, or from the track's default duration, which is in
+ * nanoseconds.
+ */
+static void mka_setup_exact_timestamps(MatroskaTrack *track, AVStream *st,
+                                       MatroskaDemuxContext *matroska)
+{
+    AVCodecParameters *par = st->codecpar;
+    int rate = par->codec_id == AV_CODEC_ID_OPUS ? OPUS_TIMESTAMP_RATE
+                                                 : par->sample_rate;
+    const char *reason;
+    int samples = 0;
+
+    if (track->ms_compat || track->audio.buf) {
+        reason = "packets stored in a compatibility or interleaved mode";
+        goto keep_clock;
+    }
+    // A full parser re-times the packets it splits or merges.
+    if (ffstream(st)->need_parsing == AVSTREAM_PARSE_FULL ||
+        ffstream(st)->need_parsing == AVSTREAM_PARSE_FULL_RAW) {
+        reason = "packets re-timed by a parser";
+        goto keep_clock;
+    }
+    if (rate <= 0) {
+        reason = "sample rate unknown";
+        goto keep_clock;
+    }
+    if (av_cmp_q(st->time_base, (AVRational){ 1, rate }) <= 0) {
+        av_log(matroska->ctx, AV_LOG_DEBUG,
+               "Track %"PRIu64": the clock of the file resolves each sample\n",
+               track->num);
+        return;
+    }
+    switch (par->codec_id) {
+    case AV_CODEC_ID_OPUS:
+        break;
+    // The packets mix block sizes, so no grid places a packet after a seek.
+    case AV_CODEC_ID_VORBIS:
+        reason = "packet lengths vary";
+        goto keep_clock;
+    case AV_CODEC_ID_AAC: {
+        MPEG4AudioConfig cfg = { 0 };
+        int frame_length, frame_rate;
+
+        if (avpriv_mpeg4audio_get_config2(&cfg, par->extradata,
+                                          par->extradata_size, 1,
+                                          matroska->ctx) < 0 ||
+            cfg.sample_rate <= 0) {
+            reason = "invalid AudioSpecificConfig";
+            goto keep_clock;
+        }
+        // A frame holds its samples at the core rate, whatever the SBR
+        // signalling, except low-delay SBR, whose frame length counts
+        // output samples.
+        frame_length = cfg.frame_length;
+        frame_rate   = cfg.sample_rate;
+        if (cfg.object_type == AOT_ER_AAC_ELD && cfg.sbr == 1)
+            frame_rate = cfg.ext_sample_rate;
+        if (frame_length <= 0 ||
+            (int64_t)frame_length * rate % frame_rate) {
+            reason = "frame length unknown";
+            goto keep_clock;
+        }
+        samples = (int64_t)frame_length * rate / frame_rate;
+        break;
+    }
+    default:
+        if (mkv_trust_default_duration(track, par))
+            samples = av_rescale_rnd(track->default_duration, rate,
+                                     1000000000, AV_ROUND_NEAR_INF);
+        if (samples <= 0) {
+            reason = "packet lengths unknown";
+            goto keep_clock;
+        }
+    }
+    track->exact_audio    = 1;
+    track->packet_samples = samples;
+    track->tick_tb        = st->time_base;
+    track->next_pts       = AV_NOPTS_VALUE;
+    track->grid_origin    = AV_NOPTS_VALUE;
+    track->ts_tolerance   = av_rescale_q_rnd(1, track->tick_tb,
+                                             (AVRational){ 1, rate },
+                                             AV_ROUND_UP);
+    track->codec_delay_in_track_tb = av_rescale_q(track->codec_delay,
+                                                  (AVRational){ 1, 1000000000 },
+                                                  (AVRational){ 1, rate });
+    avpriv_set_pts_info(st, 64, 1, rate);
+    return;
+
+keep_clock:
+    av_log(matroska->ctx, AV_LOG_VERBOSE,
+           "Track %"PRIu64" (%s): %s, keeping the clock of the file\n",
+           track->num, avcodec_get_name(par->codec_id), reason);
+}
+
 static int matroska_parse_tracks(AVFormatContext *s)
 {
     MatroskaDemuxContext *matroska = s->priv_data;
@@ -3356,6 +3514,10 @@ static int matroska_parse_tracks(AVFormatContext *s)
             memcpy(par->extradata, src, extra_size);
         }
 
+        if (type == MATROSKA_TRACK_TYPE_AUDIO &&
+            matroska->best_fit_ts)
+            mka_setup_exact_timestamps(track, st, matroska);
+
         ret = mkv_parse_block_addition_mappings(s, st, track);
         if (ret < 0)
             return ret;
@@ -3438,12 +3600,14 @@ static int matroska_read_header(AVFormatContext *s)
     FFFormatContext *const si = ffformatcontext(s);
     MatroskaDemuxContext *matroska = s->priv_data;
     EbmlList *attachments_list = &matroska->attachments;
-    EbmlList *chapters_list    = &matroska->chapters;
+    EbmlList *editions_list    = &matroska->editions;
     MatroskaAttachment *attachments;
+    MatroskaEdition *editions;
     MatroskaChapter *chapters;
     uint64_t max_start = 0;
     int64_t pos;
     Ebml ebml = { 0 };
+    int default_edition = -1;
     int i, j, res;
 
     matroska->ctx = s;
@@ -3567,17 +3731,37 @@ static int matroska_read_header(AVFormatContext *s)
         }
     }
 
-    chapters = chapters_list->elem;
-    for (i = 0; i < chapters_list->nb_elem; i++)
-        if (chapters[i].start != AV_NOPTS_VALUE && chapters[i].uid &&
-            (max_start == 0 || chapters[i].start > max_start)) {
-            chapters[i].chapter =
-                avpriv_new_chapter(s, chapters[i].uid,
-                                   (AVRational) { 1, 1000000000 },
-                                   chapters[i].start, chapters[i].end,
-                                   chapters[i].title);
-            max_start = chapters[i].start;
+    editions = editions_list->elem;
+    // Pick the first non-ordered, non-hidden Edition flagged as default.
+    for (i = 0; i < editions_list->nb_elem; i++) {
+        if (editions[i].flag_hidden || !editions[i].flag_default || editions[i].flag_ordered)
+            continue;
+        default_edition = i;
+        break;
+    }
+    // default_edition < 0 might mean no edition was flagged as default,
+    // so pick the first non-ordered, non-hidden one.
+    if (default_edition < 0)
+        for (i = 0; i < editions_list->nb_elem; i++) {
+            if (editions[i].flag_hidden || editions[i].flag_ordered)
+                continue;
+            default_edition = i;
+            break;
         }
+    if (default_edition >= 0) {
+        chapters = editions[default_edition].chapters.elem;
+        for (i = 0; i < editions[default_edition].chapters.nb_elem; i++)
+            if (chapters[i].start != AV_NOPTS_VALUE && chapters[i].uid &&
+                !chapters[i].flag_hidden &&
+                (max_start == 0 || chapters[i].start > max_start)) {
+                chapters[i].chapter =
+                    avpriv_new_chapter(s, chapters[i].uid,
+                                       (AVRational) { 1, 1000000000 },
+                                       chapters[i].start, chapters[i].end,
+                                       chapters[i].title);
+                max_start = chapters[i].start;
+            }
+    }
 
     matroska_add_index_entries(matroska);
 
@@ -4170,7 +4354,7 @@ static int matroska_parse_frame(MatroskaDemuxContext *matroska,
                                 MatroskaTrack *track, AVStream *st,
                                 AVBufferRef *buf, uint8_t *data, int pkt_size,
                                 uint64_t timecode, uint64_t lace_duration,
-                                int64_t pos, int is_keyframe,
+                                int64_t pos, int flags,
                                 MatroskaBlockMore *blockmore, int nb_blockmore,
                                 int64_t discard_padding)
 {
@@ -4230,7 +4414,7 @@ static int matroska_parse_frame(MatroskaDemuxContext *matroska,
 
     pkt->data         = pkt_data;
     pkt->size         = pkt_size;
-    pkt->flags        = is_keyframe;
+    pkt->flags        = flags;
     pkt->stream_index = st->index;
 
     for (int i = 0; i < nb_blockmore; i++) {
@@ -4289,7 +4473,7 @@ fail:
 
 static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf, uint8_t *data,
                                 int size, int64_t pos, uint64_t cluster_time,
-                                uint64_t block_duration, int is_keyframe,
+                                uint64_t block_duration, int is_keyframe, int is_discardable,
                                 MatroskaBlockMore *blockmore, int nb_blockmore,
                                 int64_t cluster_pos, int64_t discard_padding)
 {
@@ -4300,9 +4484,11 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
     AVStream *st;
     int16_t block_time;
     uint32_t lace_size[256];
+    int64_t lace_samples[256];
+    int64_t explicit_duration;
+    int laces_in_samples = 0;
     int n, flags, laces = 0;
     uint64_t num;
-    int trust_default_duration;
 
     av_assert1(buf);
 
@@ -4335,11 +4521,34 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
     size      -= 3;
     if (is_keyframe == -1)
         is_keyframe = flags & 0x80 ? AV_PKT_FLAG_KEY : 0;
+    if (is_discardable == -1)
+        is_discardable = flags & 0x01 ? AV_PKT_FLAG_DISPOSABLE : 0;
 
     if (cluster_time != (uint64_t) -1 &&
         (block_time >= 0 || cluster_time >= -block_time)) {
         uint64_t timecode_cluster_in_track_tb = (double) cluster_time / track->time_scale;
-        timecode = timecode_cluster_in_track_tb + block_time - track->codec_delay_in_track_tb;
+        timecode = timecode_cluster_in_track_tb + block_time;
+        if (track->exact_audio) {
+            int64_t ts = av_rescale_q(timecode, track->tick_tb, st->time_base);
+            // The clock only places the packets after a gap: the others
+            // continue the one before, or, after a seek, sit on the grid
+            // of packets that starts at the earliest one read.
+            if (track->grid_origin == AV_NOPTS_VALUE || ts < track->grid_origin)
+                track->grid_origin = ts;
+            if (track->next_pts != AV_NOPTS_VALUE &&
+                FFABS(ts - track->next_pts) <= track->ts_tolerance) {
+                ts = track->next_pts;
+            } else if (track->grid_step > 0 && !track->grid_varies) {
+                int64_t on_grid = track->grid_origin +
+                    av_rescale_rnd(ts - track->grid_origin, 1,
+                                   track->grid_step, AV_ROUND_NEAR_INF) *
+                    track->grid_step;
+                if (FFABS(on_grid - ts) <= track->ts_tolerance)
+                    ts = on_grid;
+            }
+            timecode = ts;
+        }
+        timecode -= track->codec_delay_in_track_tb;
         if (track->type == MATROSKA_TRACK_TYPE_SUBTITLE &&
             timecode < track->end_timecode)
             is_keyframe = 0;  /* overlapping subtitles are not key frame */
@@ -4355,7 +4564,14 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         // Compare signed timecodes. Timecode may be negative due to codec delay
         // offset. We don't support timestamps greater than int64_t anyway - see
         // AVPacket's pts.
-        if ((int64_t)timecode < (int64_t)matroska->skip_to_timecode)
+        int64_t block_ts = timecode;
+        // On a best-fit track, the seek target can be a rounded cue up to
+        // ts_tolerance after the block it names.
+        if (timecode != AV_NOPTS_VALUE)
+            block_ts = av_sat_add64(block_ts, track->ts_tolerance);
+        if (timecode == AV_NOPTS_VALUE ||
+            av_compare_ts(block_ts, st->time_base,
+                          matroska->skip_to_timecode, matroska->skip_to_tb) < 0)
             return res;
         if (is_keyframe)
             matroska->skip_to_keyframe = 0;
@@ -4372,26 +4588,63 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         return res;
     }
 
-    trust_default_duration = track->default_duration != 0;
-    if (track->audio.samplerate == 8000 && trust_default_duration) {
-        // If this is needed for more codecs, then add them here
-        if (st->codecpar->codec_id == AV_CODEC_ID_AC3) {
-            if (track->audio.samplerate != st->codecpar->sample_rate || !st->codecpar->frame_size)
-                trust_default_duration = 0;
-        }
+    if (track->exact_audio) {
+        int64_t duration = av_rescale_q(block_duration, track->tick_tb,
+                                        st->time_base);
+        // av_rescale_q() returns INT64_MIN on overflow.
+        block_duration = duration < 0 ? INT64_MAX : duration;
     }
+    explicit_duration = block_duration;
 
-    if (!block_duration && trust_default_duration)
+    if (!block_duration && mkv_trust_default_duration(track, st->codecpar))
         block_duration = av_rescale_q(track->default_duration * laces,
                                       (AVRational) { 1, 1000000000 },
                                       st->time_base);
+
+    if (track->exact_audio) {
+        const uint8_t *lace_data = data;
+        int64_t block_samples = 0;
+
+        for (n = 0; n < laces; n++) {
+            int samples = track->packet_samples;
+            if (!samples && st->codecpar->codec_id == AV_CODEC_ID_OPUS &&
+                !track->needs_decoding)
+                samples = ff_opus_packet_samples(lace_data, lace_size[n]);
+            if (samples <= 0) {
+                block_samples = -1;
+                break;
+            }
+            if ((track->grid_step && samples != track->grid_step) ||
+                (n && samples != lace_samples[0]))
+                track->grid_varies = 1;
+            lace_samples[n] = samples;
+            block_samples  += samples;
+            lace_data      += lace_size[n];
+        }
+        // A BlockDuration other than the packet lengths trims the block.
+        if (block_samples > 0 && explicit_duration &&
+            FFABS(explicit_duration - block_samples) > track->ts_tolerance)
+            block_samples = -1;
+        if (block_samples > 0 && timecode != AV_NOPTS_VALUE) {
+            block_duration   = block_samples;
+            track->next_pts  = timecode + track->codec_delay_in_track_tb +
+                               block_samples;
+            track->grid_step = lace_samples[0];
+        } else {
+            block_samples   = 0;
+            track->next_pts = AV_NOPTS_VALUE;
+        }
+        laces_in_samples = block_samples > 0;
+    }
 
     if (cluster_time != (uint64_t)-1 && (block_time >= 0 || cluster_time >= -block_time))
         track->end_timecode =
             FFMAX(track->end_timecode, timecode + block_duration);
 
     for (n = 0; n < laces; n++) {
-        int64_t lace_duration = block_duration*(n+1) / laces - block_duration*n / laces;
+        int64_t lace_duration = laces_in_samples ? lace_samples[n] :
+                                block_duration*(n+1) / laces -
+                                block_duration*n / laces;
         uint8_t *out_data = data;
         int      out_size = lace_size[n];
 
@@ -4426,7 +4679,7 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         } else {
             res = matroska_parse_frame(matroska, track, st, buf, out_data,
                                        out_size, timecode, lace_duration,
-                                       pos, is_keyframe,
+                                       pos, is_keyframe | is_discardable,
                                        blockmore, nb_blockmore,
                                        discard_padding);
             if (res)
@@ -4468,11 +4721,14 @@ static int matroska_parse_cluster(MatroskaDemuxContext *matroska)
 
         if (res >= 0 && block->bin.size > 0) {
             int is_keyframe = block->non_simple ? block->reference.count == 0 : -1;
+            int is_discardable = block->non_simple ?
+                                    (block->reference.count && !block->reference.el.i) * AV_PKT_FLAG_DISPOSABLE
+                                                  : -1;
 
             res = matroska_parse_block(matroska, block->bin.buf, block->bin.data,
                                        block->bin.size, block->bin.pos,
                                        cluster->timecode, block->duration,
-                                       is_keyframe, block->blockmore.elem,
+                                       is_keyframe, is_discardable, block->blockmore.elem,
                                        block->blockmore.nb_elem, cluster->pos,
                                        block->discard_padding);
         }
@@ -4519,7 +4775,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                               int64_t timestamp, int flags)
 {
     MatroskaDemuxContext *matroska = s->priv_data;
-    MatroskaTrack *tracks = NULL;
+    MatroskaTrack *tracks = matroska->tracks.elem, *track;
     AVStream *st = s->streams[stream_index];
     FFStream *const sti = ffstream(st);
     int i, index;
@@ -4533,6 +4789,20 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
     if (!sti->nb_index_entries)
         goto err;
     timestamp = FFMAX(timestamp, sti->index_entries[0].timestamp);
+
+    // The output of the first block starts the codec delay after its
+    // timestamp, so a forward seek to a target within that delay lands on it
+    // when no other index entry comes before the end of the delay.
+    track = matroska_find_track_by_stream(matroska, st);
+    if (track && !(flags & AVSEEK_FLAG_BACKWARD)) {
+        int64_t first_output = av_sat_add64(sti->index_entries[0].timestamp,
+                                            track->codec_delay_in_track_tb);
+
+        index = av_index_search_timestamp(st, timestamp, flags);
+        if (timestamp <= first_output &&
+            (index < 0 || sti->index_entries[index].timestamp > first_output))
+            timestamp = sti->index_entries[0].timestamp;
+    }
 
     if ((index = av_index_search_timestamp(st, timestamp, flags)) < 0 ||
          index == sti->nb_index_entries - 1) {
@@ -4550,12 +4820,12 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
                       index == sti->nb_index_entries - 1))
         goto err;
 
-    tracks = matroska->tracks.elem;
     for (i = 0; i < matroska->tracks.nb_elem; i++) {
         tracks[i].audio.pkt_cnt        = 0;
         tracks[i].audio.sub_packet_cnt = 0;
         tracks[i].audio.buf_timecode   = AV_NOPTS_VALUE;
         tracks[i].end_timecode         = 0;
+        tracks[i].next_pts             = AV_NOPTS_VALUE;
     }
 
     /* We seek to a level 1 element, so set the appropriate status. */
@@ -4567,6 +4837,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         sti->skip_to_keyframe = 1;
         matroska->skip_to_timecode = sti->index_entries[index].timestamp;
     }
+    matroska->skip_to_tb       = st->time_base;
     matroska->skip_to_keyframe = 1;
     matroska->done             = 0;
     avpriv_update_cur_dts(s, st, sti->index_entries[index].timestamp);
@@ -4599,6 +4870,8 @@ static int matroska_read_close(AVFormatContext *s)
     return 0;
 }
 
+#define OFFSET(x) offsetof(MatroskaDemuxContext, x)
+
 #if CONFIG_WEBM_DASH_MANIFEST_DEMUXER
 typedef struct {
     int64_t start_time_ns;
@@ -4606,6 +4879,20 @@ typedef struct {
     int64_t start_offset;
     int64_t end_offset;
 } CueDesc;
+
+/**
+ * The time of an index entry of the first stream on the segment clock, as
+ * cues hold it: the index holds the time with the codec delay taken off.
+ */
+static int64_t dash_index_time(AVFormatContext *s, int i)
+{
+    MatroskaDemuxContext *matroska = s->priv_data;
+    const MatroskaTrack *track = matroska_find_track_by_stream(matroska,
+                                                               s->streams[0]);
+    int64_t ts = ffstream(s->streams[0])->index_entries[i].timestamp;
+
+    return track ? av_sat_add64(ts, track->codec_delay_in_track_tb) : ts;
+}
 
 /* This function searches all the Cues and returns the CueDesc corresponding to
  * the timestamp ts. Returned CueDesc will be such that start_time_ns <= ts <
@@ -4618,23 +4905,27 @@ static CueDesc get_cue_desc(AVFormatContext *s, int64_t ts, int64_t cues_start) 
     AVIndexEntry *const index_entries = sti->index_entries;
     int nb_index_entries = sti->nb_index_entries;
     CueDesc cue_desc;
+    int64_t end_pos;
     int i;
 
     if (ts >= (int64_t)(matroska->duration * matroska->time_scale))
         return (CueDesc) {-1, -1, -1, -1};
     for (i = 1; i < nb_index_entries; i++) {
-        if (index_entries[i - 1].timestamp * matroska->time_scale <= ts &&
-            index_entries[i].timestamp * matroska->time_scale > ts) {
+        if (dash_index_time(s, i - 1) * matroska->time_scale <= ts &&
+            dash_index_time(s, i) * matroska->time_scale > ts) {
             break;
         }
     }
     --i;
-    if (index_entries[i].timestamp > matroska->duration)
+    if (dash_index_time(s, i) > matroska->duration)
         return (CueDesc) {-1, -1, -1, -1};
-    cue_desc.start_time_ns = index_entries[i].timestamp * matroska->time_scale;
+    end_pos = i != nb_index_entries - 1 ? index_entries[i + 1].pos : cues_start;
+    if (index_entries[i].pos < matroska->segment_start || end_pos < matroska->segment_start)
+        return (CueDesc) {-1, -1, -1, -1};
+    cue_desc.start_time_ns = dash_index_time(s, i) * matroska->time_scale;
     cue_desc.start_offset = index_entries[i].pos - matroska->segment_start;
     if (i != nb_index_entries - 1) {
-        cue_desc.end_time_ns = index_entries[i + 1].timestamp * matroska->time_scale;
+        cue_desc.end_time_ns = dash_index_time(s, i + 1) * matroska->time_scale;
         cue_desc.end_offset = index_entries[i + 1].pos - matroska->segment_start;
     } else {
         cue_desc.end_time_ns = matroska->duration * matroska->time_scale;
@@ -4658,16 +4949,13 @@ static int webm_clusters_start_with_keyframe(AVFormatContext *s)
     FFStream *const sti = ffstream(st);
     uint32_t id = matroska->current_id;
     int64_t cluster_pos, before_pos;
-    int index, rv = 1;
+    int rv = 1;
 
     if (sti->nb_index_entries <= 0)
         return 0;
 
     // seek to the first cluster using cues.
-    index = av_index_search_timestamp(st, 0, 0);
-    if (index < 0)
-        return 0;
-    cluster_pos = sti->index_entries[index].pos;
+    cluster_pos = sti->index_entries[0].pos;
     before_pos = avio_tell(s->pb);
     while (1) {
         uint64_t cluster_id, cluster_length;
@@ -4793,7 +5081,7 @@ static int64_t webm_dash_manifest_compute_bandwidth(AVFormatContext *s, int64_t 
 
     for (int i = 0; i < sti->nb_index_entries; i++) {
         int64_t prebuffer_ns = 1000000000;
-        int64_t time_ns = sti->index_entries[i].timestamp * matroska->time_scale;
+        int64_t time_ns = dash_index_time(s, i) * matroska->time_scale;
         double nano_seconds_per_second = 1000000000.0;
         int64_t prebuffered_ns;
         double prebuffer_bytes = 0.0;
@@ -4952,7 +5240,7 @@ static int webm_dash_manifest_cues(AVFormatContext *s, int64_t init_range)
     // for checking subsegment alignment in the muxer.
     av_bprint_init(&bprint, 0, AV_BPRINT_SIZE_UNLIMITED);
     for (int j = 0; j < sti->nb_index_entries; j++)
-        av_bprintf(&bprint, "%" PRId64",", sti->index_entries[j].timestamp);
+        av_bprintf(&bprint, "%" PRId64",", dash_index_time(s, j));
     if (!av_bprint_is_complete(&bprint)) {
         av_bprint_finalize(&bprint, NULL);
         return AVERROR(ENOMEM);
@@ -5026,7 +5314,6 @@ static int webm_dash_manifest_read_packet(AVFormatContext *s, AVPacket *pkt)
     return AVERROR_EOF;
 }
 
-#define OFFSET(x) offsetof(MatroskaDemuxContext, x)
 static const AVOption options[] = {
     { "live", "flag indicating that the input is a live file that only has the headers.", OFFSET(is_live), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "bandwidth", "bandwidth of this stream to be specified in the DASH manifest.", OFFSET(bandwidth), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },
@@ -5052,11 +5339,24 @@ const FFInputFormat ff_webm_dash_manifest_demuxer = {
 };
 #endif
 
+static const AVOption matroska_options[] = {
+    { "best_fit_ts", "fit timestamps to the units of each stream where the clock of the file is coarser", OFFSET(best_fit_ts), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+    { NULL },
+};
+
+static const AVClass matroska_class = {
+    .class_name = "Matroska / WebM demuxer",
+    .item_name  = av_default_item_name,
+    .option     = matroska_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
 const FFInputFormat ff_matroska_demuxer = {
     .p.name         = "matroska,webm",
     .p.long_name    = NULL_IF_CONFIG_SMALL("Matroska / WebM"),
     .p.extensions   = "mkv,mk3d,mka,mks,webm",
     .p.mime_type    = "audio/webm,audio/x-matroska,video/webm,video/x-matroska",
+    .p.priv_class   = &matroska_class,
     .priv_data_size = sizeof(MatroskaDemuxContext),
     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
     .read_probe     = matroska_probe,

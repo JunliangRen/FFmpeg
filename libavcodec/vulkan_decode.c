@@ -24,6 +24,7 @@
 #include "libavutil/avassert.h"
 #include "libavutil/mem.h"
 #include "libavutil/vulkan_loader.h"
+#include "av1dec.h"
 #include "h264dec.h"
 
 #define DECODER_IS_SDR(codec_id) \
@@ -249,9 +250,11 @@ int ff_vk_decode_add_slice(AVCodecContext *avctx, FFVulkanDecodePicture *vp,
     uint32_t *slice_off;
     FFVkBuffer *vkbuf;
 
-    size_t new_size = vp->slices_size + startcode_len + size +
-                      ctx->caps.minBitstreamBufferSizeAlignment;
+    uint64_t new_size = vp->slices_size + startcode_len + size +
+                        ctx->caps.minBitstreamBufferSizeAlignment;
     new_size = FFALIGN(new_size, ctx->caps.minBitstreamBufferSizeAlignment);
+    if (new_size > INT32_MAX)
+        return AVERROR(ENOSYS);
 
     if (offsets) {
         slice_off = av_fast_realloc(dec->slice_off, &dec->slice_off_max,
@@ -274,7 +277,7 @@ int ff_vk_decode_add_slice(AVCodecContext *avctx, FFVulkanDecodePicture *vp,
 
         /* Align buffer to nearest power of two. Makes fragmentation management
          * easier, and gives us ample headroom. */
-        buf_size = 2 << av_log2(buf_size);
+        buf_size = 2ULL << av_log2(buf_size);
 
         /* When the frames context uses DRM modifier tiling,
          * hwctx->create_pnext contains VkImageDrmFormatModifierListCreateInfoEXT,
@@ -733,12 +736,6 @@ static VkResult vulkan_setup_profile(AVCodecContext *avctx,
                                      AVVulkanDeviceContext *hwctx,
                                      FFVulkanFunctions *vk,
                                      const FFVulkanDecodeDescriptor *vk_desc,
-                                     VkVideoDecodeH264CapabilitiesKHR *h264_caps,
-                                     VkVideoDecodeH265CapabilitiesKHR *h265_caps,
-#if CONFIG_VP9_VULKAN_HWACCEL
-                                     VkVideoDecodeVP9CapabilitiesKHR *vp9_caps,
-#endif
-                                     VkVideoDecodeAV1CapabilitiesKHR *av1_caps,
                                      VkVideoCapabilitiesKHR *caps,
                                      VkVideoDecodeCapabilitiesKHR *dec_caps,
                                      int cur_profile)
@@ -759,7 +756,6 @@ static VkResult vulkan_setup_profile(AVCodecContext *avctx,
         return AVERROR(EINVAL);
 
     if (avctx->codec_id == AV_CODEC_ID_H264) {
-        dec_caps->pNext = h264_caps;
         usage->pNext = h264_profile;
         h264_profile->sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR;
 
@@ -775,23 +771,19 @@ static VkResult vulkan_setup_profile(AVCodecContext *avctx,
             h264_profile->pictureLayout =
                 VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_INTERLACED_INTERLEAVED_LINES_BIT_KHR;
     } else if (avctx->codec_id == AV_CODEC_ID_H265) {
-        dec_caps->pNext = h265_caps;
         usage->pNext = h265_profile;
         h265_profile->sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR;
         h265_profile->stdProfileIdc = cur_profile;
 #if CONFIG_VP9_VULKAN_HWACCEL
     } else if (avctx->codec_id == AV_CODEC_ID_VP9) {
-        dec_caps->pNext = vp9_caps;
         usage->pNext = vp9_profile;
         vp9_profile->sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR;
         vp9_profile->stdProfile = cur_profile;
 #endif
     } else if (avctx->codec_id == AV_CODEC_ID_AV1) {
-        dec_caps->pNext = av1_caps;
         usage->pNext = av1_profile;
         av1_profile->sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR;
         av1_profile->stdProfile = cur_profile;
-        av1_profile->filmGrainSupport = !(avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
     }
 
     usage->sType           = VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR;
@@ -824,10 +816,21 @@ static VkResult vulkan_setup_profile(AVCodecContext *avctx,
                                                      caps);
 }
 
+static int profile_unsupported(VkResult ret)
+{
+    return ret == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR ||
+           ret == VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+}
+
+static const char *profile_name(enum AVCodecID codec_id, int profile)
+{
+    return av_x_if_null(avcodec_profile_name(codec_id, profile), "unknown");
+}
+
 static int vulkan_decode_get_profile(AVCodecContext *avctx, AVBufferRef *frames_ref,
                                      enum AVPixelFormat *pix_fmt, VkFormat *vk_fmt,
                                      FFVulkanDecodeProfileData *prof,
-                                     int *dpb_dedicate)
+                                     int *dpb_dedicate, int *decode_only)
 {
     VkResult ret;
     int max_level, base_profile, cur_profile;
@@ -883,43 +886,64 @@ static int vulkan_decode_get_profile(AVCodecContext *avctx, AVBufferRef *frames_
                    avctx->codec_id == AV_CODEC_ID_AV1  ? STD_VIDEO_AV1_PROFILE_MAIN :
                    0;
 
-    ret = vulkan_setup_profile(avctx, prof, hwctx, vk, vk_desc,
-                               &h264_caps,
-                               &h265_caps,
+    if (avctx->codec_id == AV_CODEC_ID_H264)
+        dec_caps->pNext = &h264_caps;
+    else if (avctx->codec_id == AV_CODEC_ID_H265)
+        dec_caps->pNext = &h265_caps;
 #if CONFIG_VP9_VULKAN_HWACCEL
-                               &vp9_caps,
+    else if (avctx->codec_id == AV_CODEC_ID_VP9)
+        dec_caps->pNext = &vp9_caps;
 #endif
-                               &av1_caps,
-                               caps,
-                               dec_caps,
+    else if (avctx->codec_id == AV_CODEC_ID_AV1)
+        dec_caps->pNext = &av1_caps;
+
+    if (avctx->codec_id == AV_CODEC_ID_AV1)
+        prof->av1_profile.filmGrainSupport =
+            !(avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN);
+
+    ret = vulkan_setup_profile(avctx, prof, hwctx, vk, vk_desc, caps, dec_caps,
                                cur_profile);
-    if (ret == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR &&
-        avctx->flags & AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH &&
+
+    /* ANV returns OPERATION_NOT_SUPPORTED when it lacks filmGrainSupport */
+    if (profile_unsupported(ret) && prof->av1_profile.filmGrainSupport) {
+        const AV1DecContext *s = avctx->priv_data;
+
+        av_log(avctx, AV_LOG_VERBOSE, "%s profile %s not supported, "
+               "attempting again without filmGrainSupport\n",
+               avcodec_get_name(avctx->codec_id),
+               profile_name(avctx->codec_id, cur_profile));
+        prof->av1_profile.filmGrainSupport = 0;
+        if (vulkan_setup_profile(avctx, prof, hwctx, vk, vk_desc, caps,
+                                 dec_caps, cur_profile) != VK_SUCCESS) {
+            prof->av1_profile.filmGrainSupport = 1;
+        } else if (s->raw_seq->film_grain_params_present) {
+            av_log(avctx, AV_LOG_ERROR, "The device does not support film "
+                   "grain; set export_side_data to film_grain to export it as "
+                   "side data instead\n");
+            return AVERROR(ENOTSUP);
+        } else {
+            ret = VK_SUCCESS;
+        }
+    }
+
+    if (profile_unsupported(ret) &&
+        avctx->hwaccel_flags & AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH &&
         avctx->profile != base_profile) {
         av_log(avctx, AV_LOG_VERBOSE, "%s profile %s not supported, attempting "
                "again with profile %s\n",
                avcodec_get_name(avctx->codec_id),
-               avcodec_profile_name(avctx->codec_id, cur_profile),
-               avcodec_profile_name(avctx->codec_id, base_profile));
+               profile_name(avctx->codec_id, cur_profile),
+               profile_name(avctx->codec_id, base_profile));
         cur_profile = base_profile;
-        ret = vulkan_setup_profile(avctx, prof, hwctx, vk, vk_desc,
-                                   &h264_caps,
-                                   &h265_caps,
-#if CONFIG_VP9_VULKAN_HWACCEL
-                                   &vp9_caps,
-#endif
-                                   &av1_caps,
-                                   caps,
-                                   dec_caps,
-                                   cur_profile);
+        ret = vulkan_setup_profile(avctx, prof, hwctx, vk, vk_desc, caps,
+                                   dec_caps, cur_profile);
     }
 
-    if (ret == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR ||
-        ret == VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR) {
+    if (profile_unsupported(ret)) {
         av_log(avctx, AV_LOG_VERBOSE, "Unable to initialize video session: "
                "%s profile \"%s\" not supported!\n",
                avcodec_get_name(avctx->codec_id),
-               avcodec_profile_name(avctx->codec_id, cur_profile));
+               profile_name(avctx->codec_id, cur_profile));
         return AVERROR(EINVAL);
     } else if (ret == VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR) {
         if (avctx->codec_id == AV_CODEC_ID_H264)
@@ -952,7 +976,7 @@ static int vulkan_decode_get_profile(AVCodecContext *avctx, AVBufferRef *frames_
 
     av_log(avctx, AV_LOG_VERBOSE, "Decoder capabilities for %s profile \"%s\":\n",
            avcodec_get_name(avctx->codec_id),
-           avcodec_profile_name(avctx->codec_id, cur_profile));
+           profile_name(avctx->codec_id, cur_profile));
     av_log(avctx, AV_LOG_VERBOSE, "    Maximum level: %i (stream %i)\n",
            max_level, avctx->level);
     av_log(avctx, AV_LOG_VERBOSE, "    Width: from %i to %i\n",
@@ -1031,15 +1055,32 @@ static int vulkan_decode_get_profile(AVCodecContext *avctx, AVBufferRef *frames_
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT         |
                               VK_IMAGE_USAGE_SAMPLED_BIT;
 
+        /* Some drivers omit unrequested video usages from the returned
+         * properties, so query optional encode-source support explicitly.
+         * An image-format probe after decode-only enumeration would always
+         * add a query; here an extra count query is needed only on fallback. */
         if ((ctx->s.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
             (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
             fmt_info.imageUsage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
     }
 
+    *decode_only = 0;
+
     /* Get the format of the images necessary */
     ret = vk->GetPhysicalDeviceVideoFormatPropertiesKHR(hwctx->phys_dev,
                                                         &fmt_info,
                                                         &nb_out_fmts, NULL);
+    /* Requiring encode-source usage can exclude formats usable for decoding.
+     * Retry without it so decode-only formats can still initialize. */
+    if ((fmt_info.imageUsage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+        (ret == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR ||
+         (ret == VK_SUCCESS && !nb_out_fmts))) {
+        fmt_info.imageUsage &= ~VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
+        *decode_only = 1;
+        ret = vk->GetPhysicalDeviceVideoFormatPropertiesKHR(hwctx->phys_dev,
+                                                            &fmt_info,
+                                                            &nb_out_fmts, NULL);
+    }
     if (ret == VK_ERROR_FORMAT_NOT_SUPPORTED ||
         (!nb_out_fmts && ret == VK_SUCCESS)) {
         return AVERROR(EINVAL);
@@ -1117,7 +1158,7 @@ static void free_profile_data(AVHWFramesContext *hwfc)
 
 int ff_vk_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames_ctx)
 {
-    int err, dedicated_dpb;
+    int err, dedicated_dpb, decode_only;
     AVHWFramesContext *frames_ctx = (AVHWFramesContext*)hw_frames_ctx->data;
     AVVulkanFramesContext *hwfc = frames_ctx->hwctx;
     FFVulkanDecodeContext *dec = avctx->internal->hwaccel_priv_data;
@@ -1140,7 +1181,7 @@ int ff_vk_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames_ctx)
         err = vulkan_decode_get_profile(avctx, hw_frames_ctx,
                                         &frames_ctx->sw_format,
                                         &hwfc->format[0],
-                                        prof, &dedicated_dpb);
+                                        prof, &dedicated_dpb, &decode_only);
         if (err < 0) {
             av_free(prof);
             return err;
@@ -1209,7 +1250,8 @@ int ff_vk_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames_ctx)
             hwfc->usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
 
         ctx = dec->shared_ctx;
-        if ((ctx->s.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
+        if (!decode_only &&
+            (ctx->s.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
             (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
             hwfc->usage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
     }
@@ -1295,6 +1337,13 @@ int ff_vk_decode_init(AVCodecContext *avctx)
     if ((vk_desc->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && !profile) {
         av_log(avctx, AV_LOG_ERROR, "Video profile missing from frames context!");
         return AVERROR(EINVAL);
+    }
+
+    if (avctx->codec_id == AV_CODEC_ID_AV1) {
+        const VkVideoDecodeAV1ProfileInfoKHR *av1_profile =
+            ff_vk_find_struct(profile->pNext,
+                              VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR);
+        dec->external_fg = !av1_profile->filmGrainSupport;
     }
 
     /* Create queue context */

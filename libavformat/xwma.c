@@ -33,7 +33,11 @@
  */
 
 typedef struct XWMAContext {
+    int64_t data_start;
     int64_t data_end;
+    uint32_t *dpds_table;
+    uint32_t dpds_table_size;
+    uint32_t bytes_per_sample;
 } XWMAContext;
 
 static int xwma_probe(const AVProbeData *p)
@@ -201,16 +205,19 @@ static int xwma_read_header(AVFormatContext *s)
             if (dpds_table_size == 0 || dpds_table_size >= INT_MAX / 4) {
                 av_log(s, AV_LOG_ERROR,
                        "dpds chunk size %"PRId64" invalid\n", size);
-                return AVERROR_INVALIDDATA;
+                ret = AVERROR_INVALIDDATA;
+                goto fail;
             }
 
-            /* Allocate some temporary storage to keep the dpds data around.
-             * for processing later on.
+            /* Keep the dpds data around, both for processing later on and
+             * for timestamping packets; it is freed in xwma_read_close.
              */
             dpds_table = av_malloc_array(dpds_table_size, sizeof(uint32_t));
             if (!dpds_table) {
-                return AVERROR(ENOMEM);
+                ret = AVERROR(ENOMEM);
+                goto fail;
             }
+            xwma->dpds_table = dpds_table;
 
             for (i = 0; i < dpds_table_size; ++i) {
                 if (avio_feof(pb)) {
@@ -229,6 +236,7 @@ static int xwma_read_header(AVFormatContext *s)
         ret = AVERROR_INVALIDDATA;
         goto fail;
     }
+    xwma->data_start = avio_tell(pb);
     if (!size) {
         xwma->data_end = INT64_MAX;
     } else
@@ -252,6 +260,10 @@ static int xwma_read_header(AVFormatContext *s)
         }
 
         st->duration = total_decoded_bytes / bytes_per_sample;
+
+        /* Packets are timestamped from the table in xwma_read_packet. */
+        xwma->dpds_table_size  = dpds_table_size;
+        xwma->bytes_per_sample = bytes_per_sample;
 
         /* Use the dpds data to build a seek table.  We can only do this after
          * we know the offset to the data chunk, as we need that to determine
@@ -284,21 +296,20 @@ static int xwma_read_header(AVFormatContext *s)
     }
 
 fail:
-    av_free(dpds_table);
-
     return ret;
 }
 
 static int xwma_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     int ret, size;
-    int64_t left;
+    int64_t left, pos;
     AVStream *st;
     XWMAContext *xwma = s->priv_data;
 
     st = s->streams[0];
 
-    left = xwma->data_end - avio_tell(s->pb);
+    pos  = avio_tell(s->pb);
+    left = xwma->data_end - pos;
     if (left <= 0) {
         return AVERROR_EOF;
     }
@@ -311,15 +322,43 @@ static int xwma_read_packet(AVFormatContext *s, AVPacket *pkt)
     if (ret < 0)
         return ret;
 
+    /* Packets decode to a variable number of samples, so a duration guessed
+     * from the bitrate drifts. The dpds table holds the exact cumulative
+     * decoded size after each packet; use it where the packet lines up. */
+    if (xwma->dpds_table_size && st->codecpar->block_align > 1 &&
+        pos >= xwma->data_start &&
+        (pos - xwma->data_start) % st->codecpar->block_align == 0) {
+        int64_t idx = (pos - xwma->data_start) / st->codecpar->block_align;
+
+        if (idx < xwma->dpds_table_size) {
+            int64_t start = idx ? xwma->dpds_table[idx - 1] / xwma->bytes_per_sample : 0;
+            int64_t end   = xwma->dpds_table[idx] / xwma->bytes_per_sample;
+
+            pkt->pts = pkt->dts = start;
+            if (end > start)
+                pkt->duration = end - start;
+        }
+    }
+
     pkt->stream_index = 0;
     return ret;
+}
+
+static int xwma_read_close(AVFormatContext *s)
+{
+    XWMAContext *xwma = s->priv_data;
+
+    av_freep(&xwma->dpds_table);
+    return 0;
 }
 
 const FFInputFormat ff_xwma_demuxer = {
     .p.name         = "xwma",
     .p.long_name    = NULL_IF_CONFIG_SMALL("Microsoft xWMA"),
     .priv_data_size = sizeof(XWMAContext),
+    .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
     .read_probe     = xwma_probe,
     .read_header    = xwma_read_header,
     .read_packet    = xwma_read_packet,
+    .read_close     = xwma_read_close,
 };

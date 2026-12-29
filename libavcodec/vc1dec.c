@@ -374,7 +374,10 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
         return AVERROR(ENOMEM);
 
     v->n_allocated_blks = s->mb_width + 2;
-    v->block            = av_malloc(sizeof(*v->block) * v->n_allocated_blks);
+    // FIXME: The 4x4 and 4x8 LASX and 4x8 MSA inverse transform DSP functions
+    // overread the (offsetted) input block, hence the padding.
+    v->block            = av_malloc(sizeof(*v->block) * v->n_allocated_blks +
+                                    4 * sizeof(***v->block) * (HAVE_LASX || HAVE_MSA));
     v->cbp_base         = av_malloc(sizeof(v->cbp_base[0]) * 3 * s->mb_stride);
     if (!v->block || !v->cbp_base)
         return AVERROR(ENOMEM);
@@ -420,7 +423,7 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
                 return AVERROR(ENOMEM);
     }
 
-    ret = ff_intrax8_common_init(s->avctx, &v->x8, v->blocks[0],
+    ret = ff_intrax8_common_init(s->avctx, &v->x8, v->blk,
                                  s->mb_width, s->mb_height);
     if (ret < 0)
         return ret;
@@ -856,8 +859,10 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     buf_size3 = v->vc1dsp.vc1_unescape_buffer(start + 4, size,
                                                               slices[n_slices].buf);
                     ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
-                    if (ret < 0)
+                    if (ret < 0) {
+                        av_freep(&slices[n_slices].buf);
                         goto err;
+                    }
                     slices[n_slices].mby_start = avctx->coded_height + 31 >> 5;
                     slices[n_slices].rawbuf = start;
                     slices[n_slices].raw_size = size + 4;
@@ -889,8 +894,10 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     buf_size3 = v->vc1dsp.vc1_unescape_buffer(start + 4, size,
                                                               slices[n_slices].buf);
                     ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
-                    if (ret < 0)
+                    if (ret < 0) {
+                        av_freep(&slices[n_slices].buf);
                         goto err;
+                    }
                     slices[n_slices].mby_start = get_bits(&slices[n_slices].gb, 9);
                     slices[n_slices].rawbuf = start;
                     slices[n_slices].raw_size = size + 4;
@@ -924,8 +931,10 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                 }
                 buf_size3 = v->vc1dsp.vc1_unescape_buffer(divider + 4, buf + buf_size - divider - 4, slices[n_slices].buf);
                 ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
-                if (ret < 0)
+                if (ret < 0) {
+                    av_freep(&slices[n_slices].buf);
                     goto err;
+                }
                 slices[n_slices].mby_start = s->mb_height + 1 >> 1;
                 slices[n_slices].rawbuf = divider;
                 slices[n_slices].raw_size = buf + buf_size - divider;

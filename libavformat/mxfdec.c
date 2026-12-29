@@ -192,6 +192,12 @@ typedef struct {
     int64_t origin;
 } MXFTrack;
 
+#define MXF_BLACK_REF_LEVEL_PRESENT (1 << 0)
+#define MXF_WHITE_REF_LEVEL_PRESENT (1 << 1)
+#define MXF_COLOR_RANGE_PRESENT     (1 << 2)
+#define MXF_COMPONENT_MAX_REF_PRESENT (1 << 3)
+#define MXF_COMPONENT_MIN_REF_PRESENT (1 << 4)
+
 typedef struct MXFDescriptor {
     MXFMetadataSet meta;
     UID essence_container_ul;
@@ -202,11 +208,12 @@ typedef struct MXFDescriptor {
     int width;
     int height; /* Field height, not frame height */
     int frame_layout; /* See MXFFrameLayout enum */
-    int video_line_map[2];
-#define MXF_FIELD_DOMINANCE_DEFAULT 0
-#define MXF_FIELD_DOMINANCE_FF 1 /* coded first, displayed first */
-#define MXF_FIELD_DOMINANCE_FL 2 /* coded first, displayed last */
+#define MXF_FIELD_DOMINANCE_FIRST  1
+#define MXF_FIELD_DOMINANCE_SECOND 2
     int field_dominance;
+    int has_field_dominance;
+    int32_t display_f2_offset;
+    int has_display_f2_offset;
     int channels;
     int bits_per_sample;
     int64_t duration; /* ContainerDuration optional property */
@@ -214,6 +221,11 @@ typedef struct MXFDescriptor {
     unsigned int black_ref_level;
     unsigned int white_ref_level;
     unsigned int color_range;
+    unsigned int range_items;  ///< MXF_*_PRESENT flags of the range items that were read
+    int signal_standard;
+    unsigned int rgb_depth;    ///< from the RGBA pixel layout
+    unsigned int component_max_ref;
+    unsigned int component_min_ref;
     unsigned int horiz_subsampling;
     unsigned int vert_subsampling;
     UID *file_descriptors_refs;
@@ -684,7 +696,9 @@ static int mxf_decrypt_triplet(AVFormatContext *s, AVPacket *pkt, KLVPacket *klv
     plaintext_size = avio_rb64(pb);
     // source klv key
     klv_decode_ber_length(pb, NULL);
-    avio_read(pb, klv->key, 16);
+    ret = ffio_read_size(pb, klv->key, 16);
+    if (ret < 0)
+        return ret;
     if (!IS_KLV_KEY(klv, mxf_essence_element_key))
         return AVERROR_INVALIDDATA;
 
@@ -701,9 +715,11 @@ static int mxf_decrypt_triplet(AVFormatContext *s, AVPacket *pkt, KLVPacket *klv
     size = klv_decode_ber_length(pb, NULL);
     if (size < 32 || size - 32 < orig_size || (int)orig_size != orig_size)
         return AVERROR_INVALIDDATA;
-    avio_read(pb, ivec, 16);
+    ret = ffio_read_size(pb, ivec, 16);
+    if (ret < 0)
+        return ret;
     ret = ffio_read_size(pb, tmpbuf, 16);
-    if (ret < 16)
+    if (ret < 0)
         return ret;
     if (mxf->aesc)
         av_aes_crypt(mxf->aesc, tmpbuf, tmpbuf, 1, ivec, 1);
@@ -1320,6 +1336,7 @@ static int mxf_read_index_table_segment(void *arg, AVIOContext *pb, int tag, int
 
 static void mxf_read_pixel_layout(AVIOContext *pb, MXFDescriptor *descriptor)
 {
+    unsigned depth[3] = { 0 };
     int code, value, ofs = 0;
     char layout[16] = {0}; /* not for printing, may end up not terminated on purpose */
 
@@ -1331,17 +1348,22 @@ static void mxf_read_pixel_layout(AVIOContext *pb, MXFDescriptor *descriptor)
         if (ofs <= 14) {
             layout[ofs++] = code;
             layout[ofs++] = value;
+            switch (code) {
+            case 'R': case 'r': depth[0] += value; break;
+            case 'G': case 'g': depth[1] += value; break;
+            case 'B': case 'b': depth[2] += value; break;
+            }
         } else
             break;  /* don't read byte by byte on sneaky files filled with lots of non-zeroes */
     } while (code != 0); /* SMPTE 377M E.2.46 */
 
+    descriptor->rgb_depth = FFMAX3(depth[0], depth[1], depth[2]);
     ff_mxf_decode_pixel_layout(layout, &descriptor->pix_fmt);
 }
 
 static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int size, UID uid, int64_t klv_offset)
 {
     MXFDescriptor *descriptor = arg;
-    int entry_count, entry_size;
 
     switch(tag) {
     case 0x3F01:
@@ -1371,21 +1393,6 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
     case 0x320C:
         descriptor->frame_layout = avio_r8(pb);
         break;
-    case 0x320D:
-        entry_count = avio_rb32(pb);
-        entry_size = avio_rb32(pb);
-        if (entry_size == 4) {
-            if (entry_count > 0)
-                descriptor->video_line_map[0] = avio_rb32(pb);
-            else
-                descriptor->video_line_map[0] = 0;
-            if (entry_count > 1)
-                descriptor->video_line_map[1] = avio_rb32(pb);
-            else
-                descriptor->video_line_map[1] = 0;
-        } else
-            av_log(NULL, AV_LOG_WARNING, "VideoLineMap element size %d currently not supported\n", entry_size);
-        break;
     case 0x320E:
         descriptor->aspect_ratio.num = avio_rb32(pb);
         descriptor->aspect_ratio.den = avio_rb32(pb);
@@ -1395,6 +1402,11 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
         break;
     case 0x3212:
         descriptor->field_dominance = avio_r8(pb);
+        descriptor->has_field_dominance = 1;
+        break;
+    case 0x3217:
+        descriptor->display_f2_offset = avio_rb32(pb);
+        descriptor->has_display_f2_offset = 1;
         break;
     case 0x3219:
         avio_read(pb, descriptor->color_primaries_ul, 16);
@@ -1410,12 +1422,18 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
         break;
     case 0x3304:
         descriptor->black_ref_level = avio_rb32(pb);
+        descriptor->range_items |= MXF_BLACK_REF_LEVEL_PRESENT;
         break;
     case 0x3305:
         descriptor->white_ref_level = avio_rb32(pb);
+        descriptor->range_items |= MXF_WHITE_REF_LEVEL_PRESENT;
         break;
     case 0x3306:
         descriptor->color_range = avio_rb32(pb);
+        descriptor->range_items |= MXF_COLOR_RANGE_PRESENT;
+        break;
+    case 0x3215:
+        descriptor->signal_standard = avio_r8(pb);
         break;
     case 0x3308:
         descriptor->vert_subsampling = avio_rb32(pb);
@@ -1435,6 +1453,18 @@ static int mxf_read_generic_descriptor(void *arg, AVIOContext *pb, int tag, int 
         break;
     case 0x3401:
         mxf_read_pixel_layout(pb, descriptor);
+        break;
+    case 0x3406:
+        if (size != 4)
+            break;
+        descriptor->component_max_ref = avio_rb32(pb);
+        descriptor->range_items |= MXF_COMPONENT_MAX_REF_PRESENT;
+        break;
+    case 0x3407:
+        if (size != 4)
+            break;
+        descriptor->component_min_ref = avio_rb32(pb);
+        descriptor->range_items |= MXF_COMPONENT_MIN_REF_PRESENT;
         break;
     default:
         /* Private uid used by SONY C0023S01.mxf */
@@ -2526,26 +2556,84 @@ static int mxf_add_metadata_stream(MXFContext *mxf, MXFTrack *track)
     return 0;
 }
 
-static enum AVColorRange mxf_get_color_range(MXFContext *mxf, MXFDescriptor *descriptor)
+static enum AVColorRange mxf_get_color_range(MXFContext *mxf, MXFDescriptor *descriptor,
+                                            enum AVCodecID codec_id, const MXFCodecUL *codec_ul)
 {
-    if (descriptor->black_ref_level || descriptor->white_ref_level || descriptor->color_range) {
-        /* CDCI range metadata */
-        if (!descriptor->component_depth)
+    unsigned depth = descriptor->component_depth;
+    unsigned black = descriptor->black_ref_level;
+    unsigned white = descriptor->white_ref_level;
+    unsigned range = descriptor->color_range;
+
+    if (descriptor->rgb_depth ||
+        descriptor->range_items & (MXF_COMPONENT_MAX_REF_PRESENT | MXF_COMPONENT_MIN_REF_PRESENT)) {
+        /* RGBA range metadata, absent items default to 255 and 0 */
+        unsigned rgb_depth = descriptor->rgb_depth;
+        unsigned max_ref = descriptor->range_items & MXF_COMPONENT_MAX_REF_PRESENT ?
+                           descriptor->component_max_ref : 255;
+        unsigned min_ref = descriptor->component_min_ref;
+        if (!rgb_depth || rgb_depth >= 31)
             return AVCOL_RANGE_UNSPECIFIED;
-        if (descriptor->black_ref_level == 0 && descriptor->component_depth < 31 &&
-            descriptor->white_ref_level == ((1<<descriptor->component_depth) - 1) &&
-            (descriptor->color_range    == (1<<descriptor->component_depth) ||
-             descriptor->color_range    == ((1<<descriptor->component_depth) - 1)))
+        /* Legacy 16-bit FFV1 layouts are ambiguous unless the coding label
+         * identifies an integer-only version. */
+        if (rgb_depth == 16 && codec_id == AV_CODEC_ID_FFV1 &&
+            !(codec_ul->id == AV_CODEC_ID_FFV1 && codec_ul->uid[14] <= 4) &&
+            min_ref == 0 && max_ref == 65535)
+            return AVCOL_RANGE_UNSPECIFIED;
+        /* the defaults only describe 8-bit components */
+        if (!(descriptor->range_items & (MXF_COMPONENT_MAX_REF_PRESENT | MXF_COMPONENT_MIN_REF_PRESENT)) &&
+            rgb_depth != 8)
+            return AVCOL_RANGE_UNSPECIFIED;
+        if (min_ref == 0 && max_ref == (1U << rgb_depth) - 1)
             return AVCOL_RANGE_JPEG;
-        if (descriptor->component_depth >= 8 && descriptor->component_depth < 31 &&
-            descriptor->black_ref_level == (1  <<(descriptor->component_depth - 4)) &&
-            descriptor->white_ref_level == (235<<(descriptor->component_depth - 8)) &&
-            descriptor->color_range     == ((14<<(descriptor->component_depth - 4)) + 1))
+        if (rgb_depth >= 8 &&
+            min_ref == 16 << (rgb_depth - 8) && max_ref == 235 << (rgb_depth - 8))
             return AVCOL_RANGE_MPEG;
-        avpriv_request_sample(mxf->fc, "Unrecognized CDCI color range (color diff range %d, b %d, w %d, depth %d)",
-                              descriptor->color_range, descriptor->black_ref_level,
-                              descriptor->white_ref_level, descriptor->component_depth);
+        /* ST 2019-4 Table 7 gives peak excursions for DNxHD. */
+        if (codec_id == AV_CODEC_ID_DNXHD &&
+            ((rgb_depth == 10 && min_ref == 4  && max_ref == 1019) ||
+             (rgb_depth == 12 && min_ref == 16 && max_ref == 4079)))
+            return AVCOL_RANGE_MPEG;
+        avpriv_request_sample(mxf->fc, "Unrecognized RGBA color range (min %u, max %u, depth %u)",
+                              min_ref, max_ref, rgb_depth);
+        return AVCOL_RANGE_UNSPECIFIED;
     }
+
+    /* CDCI range metadata */
+    if (!descriptor->range_items || !depth)
+        return AVCOL_RANGE_UNSPECIFIED;
+
+    if (depth < 31) {
+        unsigned def_black, def_white, def_range;
+
+        /* defaults for absent items, SMPTE ST 377-1 G.2.32 to G.2.34 */
+        if (descriptor->signal_standard >= 1 && descriptor->signal_standard <= 6 && depth >= 8) {
+            /* the interface standards of G.2.3 all use these levels */
+            def_black = 16  << (depth - 8);
+            def_white = 235 << (depth - 8);
+            def_range = (224 << (depth - 8)) + 1;
+        } else {
+            def_black = depth == 8 ? 16  : depth == 10 ? 64  : 0;
+            def_white = depth == 8 ? 235 : depth == 10 ? 940 : (1U << depth) - 1;
+            def_range = (1U << depth) - 1;
+        }
+        if (!(descriptor->range_items & MXF_BLACK_REF_LEVEL_PRESENT))
+            black = def_black;
+        if (!(descriptor->range_items & MXF_WHITE_REF_LEVEL_PRESENT))
+            white = def_white;
+        if (!(descriptor->range_items & MXF_COLOR_RANGE_PRESENT))
+            range = def_range;
+
+        if (black == 0 && white == (1U << depth) - 1 &&
+            (range == 1U << depth || range == (1U << depth) - 1))
+            return AVCOL_RANGE_JPEG;
+        if (depth >= 8 &&
+            black == 16  << (depth - 8) &&
+            white == 235 << (depth - 8) &&
+            range == (224 << (depth - 8)) + 1)
+            return AVCOL_RANGE_MPEG;
+    }
+    avpriv_request_sample(mxf->fc, "Unrecognized CDCI color range (color diff range %u, b %u, w %u, depth %u)",
+                          range, black, white, depth);
 
     return AVCOL_RANGE_UNSPECIFIED;
 }
@@ -2682,6 +2770,32 @@ static int parse_mca_labels(MXFContext *mxf, MXFTrack *source_track, MXFDescript
         return ret;
 
     return 0;
+}
+
+static enum AVFieldOrder mxf_get_field_order(const MXFDescriptor *descriptor,
+                                             enum AVCodecID codec_id, int height)
+{
+    int first = descriptor->has_field_dominance ? descriptor->field_dominance :
+                                                 MXF_FIELD_DOMINANCE_FIRST;
+    int field1_is_top;
+
+    /* RDD 44 Table 6 defines ProRes interlace order through DisplayF2Offset. */
+    if (codec_id == AV_CODEC_ID_PRORES && descriptor->frame_layout == SeparateFields &&
+        descriptor->has_display_f2_offset &&
+        (descriptor->display_f2_offset == 0 || descriptor->display_f2_offset == -1))
+        return descriptor->display_f2_offset ? AV_FIELD_BB : AV_FIELD_TT;
+
+    if (first != MXF_FIELD_DOMINANCE_FIRST && first != MXF_FIELD_DOMINANCE_SECOND)
+        return AV_FIELD_UNKNOWN;
+
+    /* Report the order of the stored raster. StoredF2Offset only changes
+     * which field is upper in the sampled rectangle (ST 377-1 G.2.18). */
+    field1_is_top = 1;
+    if (codec_id == AV_CODEC_ID_DVVIDEO && (height == 480 || height == 576))
+        field1_is_top = 0; // SD DV starts with field 2 (ST 314).
+
+    return (first == MXF_FIELD_DOMINANCE_FIRST) == field1_is_top ?
+           AV_FIELD_TT : AV_FIELD_BB;
 }
 
 static int mxf_parse_structural_metadata(MXFContext *mxf)
@@ -2914,6 +3028,10 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
                 st->codecpar->codec_id = container_ul->id;
             st->codecpar->width = descriptor->width;
             st->codecpar->height = descriptor->height; /* Field height, not frame height */
+            av_log(mxf->fc, AV_LOG_DEBUG, "FrameLayout: %d\n", descriptor->frame_layout);
+            if (descriptor->has_field_dominance)
+                av_log(mxf->fc, AV_LOG_DEBUG, "FieldDominance: %d\n",
+                       descriptor->field_dominance);
             switch (descriptor->frame_layout) {
                 case FullFrame:
                     st->codecpar->field_order = AV_FIELD_PROGRESSIVE;
@@ -2924,54 +3042,19 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
                     break; /* The correct thing to do here is fall through, but by breaking we might be
                               able to decode some streams at half the vertical resolution, rather than not al all.
                               It's also for compatibility with the old behavior. */
-                case MixedFields:
-                    break;
                 case SegmentedFrame:
                     st->codecpar->field_order = AV_FIELD_PROGRESSIVE;
-                    av_fallthrough;
-                case SeparateFields:
-                    av_log(mxf->fc, AV_LOG_DEBUG, "video_line_map: (%d, %d), field_dominance: %d\n",
-                           descriptor->video_line_map[0], descriptor->video_line_map[1],
-                           descriptor->field_dominance);
-                    if ((descriptor->video_line_map[0] > 0) && (descriptor->video_line_map[1] > 0)) {
-                        /* Detect coded field order from VideoLineMap:
-                         *  (even, even) => bottom field coded first
-                         *  (even, odd)  => top field coded first
-                         *  (odd, even)  => top field coded first
-                         *  (odd, odd)   => bottom field coded first
-                         */
-                        if ((descriptor->video_line_map[0] + descriptor->video_line_map[1]) % 2) {
-                            switch (descriptor->field_dominance) {
-                                case MXF_FIELD_DOMINANCE_DEFAULT:
-                                case MXF_FIELD_DOMINANCE_FF:
-                                    st->codecpar->field_order = AV_FIELD_TT;
-                                    break;
-                                case MXF_FIELD_DOMINANCE_FL:
-                                    st->codecpar->field_order = AV_FIELD_TB;
-                                    break;
-                                default:
-                                    avpriv_request_sample(mxf->fc,
-                                                          "Field dominance %d support",
-                                                          descriptor->field_dominance);
-                            }
-                        } else {
-                            switch (descriptor->field_dominance) {
-                                case MXF_FIELD_DOMINANCE_DEFAULT:
-                                case MXF_FIELD_DOMINANCE_FF:
-                                    st->codecpar->field_order = AV_FIELD_BB;
-                                    break;
-                                case MXF_FIELD_DOMINANCE_FL:
-                                    st->codecpar->field_order = AV_FIELD_BT;
-                                    break;
-                                default:
-                                    avpriv_request_sample(mxf->fc,
-                                                          "Field dominance %d support",
-                                                          descriptor->field_dominance);
-                            }
-                        }
-                    }
-                    /* Turn field height into frame height. */
+                    if (st->codecpar->codec_id == AV_CODEC_ID_PRORES)
+                        break; /* StoredHeight is the frame height (ST 377-1 G.2.7). */
                     st->codecpar->height *= 2;
+                    break;
+                case SeparateFields:
+                    st->codecpar->height *= 2;
+                    av_fallthrough;
+                case MixedFields:
+                    st->codecpar->field_order = mxf_get_field_order(descriptor,
+                                                                  st->codecpar->codec_id,
+                                                                  st->codecpar->height);
                     break;
                 default:
                     av_log(mxf->fc, AV_LOG_INFO, "Unknown frame layout type: %d\n", descriptor->frame_layout);
@@ -3036,7 +3119,7 @@ static int mxf_parse_structural_metadata(MXFContext *mxf)
             }
             if (descriptor->aspect_ratio.num && descriptor->aspect_ratio.den)
                 sti->display_aspect_ratio = descriptor->aspect_ratio;
-            st->codecpar->color_range     = mxf_get_color_range(mxf, descriptor);
+            st->codecpar->color_range     = mxf_get_color_range(mxf, descriptor, st->codecpar->codec_id, codec_ul);
             st->codecpar->color_primaries = mxf_get_codec_ul(ff_mxf_color_primaries_uls, &descriptor->color_primaries_ul)->id;
             st->codecpar->color_trc       = mxf_get_codec_ul(ff_mxf_color_trc_uls, &descriptor->color_trc_ul)->id;
             st->codecpar->color_space     = mxf_get_codec_ul(ff_mxf_color_space_uls, &descriptor->color_space_ul)->id;

@@ -34,6 +34,7 @@
 #include "avcodec.h"
 #include "get_bits.h"
 #include "golomb.h"
+#include "idctdsp.h"
 #include "cavs.h"
 #include "codec_internal.h"
 #include "profiles.h"
@@ -584,8 +585,15 @@ static inline int get_ue_code(GetBitContext *gb, int order)
     return ret;
 }
 
-static inline int dequant(AVSContext *h, int16_t *level_buf, uint8_t *run_buf,
-                          int16_t *dst, int mul, int shift, int coeff_num)
+/**
+ * Inverse scan and dequantize the level/run pairs of one block into dst.
+ * @param weighted scale by WeightingQuantMatrix8x8 as well; a constant in
+ *                 both callers, so each gets its own loop
+ */
+static av_always_inline int dequant_internal(AVSContext *h, int16_t *level_buf,
+                                            uint8_t *run_buf, int16_t *dst,
+                                            int mul, int shift, int coeff_num,
+                                            int weighted)
 {
     int round = 1 << (shift - 1);
     int pos = -1;
@@ -600,9 +608,27 @@ static inline int dequant(AVSContext *h, int16_t *level_buf, uint8_t *run_buf,
                    h->cur.poc, h->mbx, h->mby);
             return AVERROR_INVALIDDATA;
         }
-        dst[scantab[pos]] = (level_buf[coeff_num] * mul + round) >> shift;
+        if (weighted) {
+            /* scale by WeightingQuantMatrix8x8 first (9.6.2); c * mul
+             * exceeds 32 bits even for conformant coefficients
+             */
+            int64_t c = level_buf[coeff_num] * h->wq_matrix[scantab[pos]] >> 3;
+            dst[scantab[pos]] = ((c * mul >> 4) + round) >> shift;
+        } else {
+            dst[scantab[pos]] = (level_buf[coeff_num] * mul + round) >> shift;
+        }
     }
     return 0;
+}
+
+static inline int dequant(AVSContext *h, int16_t *level_buf, uint8_t *run_buf,
+                          int16_t *dst, int mul, int shift, int coeff_num)
+{
+    if (h->weighting_quant)
+        return dequant_internal(h, level_buf, run_buf, dst, mul, shift,
+                                coeff_num, 1);
+    return dequant_internal(h, level_buf, run_buf, dst, mul, shift,
+                            coeff_num, 0);
 }
 
 /**
@@ -1079,19 +1105,16 @@ static int is_start_code_offset(AVSContext *h, int offset)
 }
 
 /**
- * Position the reader on the start code that ends an AEC slice: the first
- * one at or after the slice's own payload. The reader position is not
- * reliable: the arithmetic decoder's look ahead has run past it.
+ * Position the reader on the first start code prefix at or after @p offset,
+ * or near the end of the buffer when there is none.
+ * @return 1 if a start code prefix was found
  */
-static void aec_end_of_slice(AVSContext *h)
+static int seek_to_start_code(AVSContext *h, int offset)
 {
     GetBitContext *gb = &h->gb;
     const uint8_t *buf = gb->buffer;
     int size = gb->size_in_bits >> 3;
-    int i    = h->aec_start;
-
-    /* release gb; check_for_slice() waits for this */
-    h->aec.gb = NULL;
+    int i    = offset;
 
     for (; i + 2 < size; i++)
         if (!buf[i] && !buf[i + 1] && buf[i + 2] == 1 &&
@@ -1099,6 +1122,20 @@ static void aec_end_of_slice(AVSContext *h)
             break;
     if (init_get_bits8(gb, buf, size) >= 0)
         skip_bits_long(gb, i * 8);
+    return i + 2 < size;
+}
+
+/**
+ * Position the reader on the start code that ends an AEC slice: the first
+ * one at or after the slice's own payload. The reader position is not
+ * reliable: the arithmetic decoder's look ahead has run past it.
+ */
+static void aec_end_of_slice(AVSContext *h)
+{
+    /* release gb; check_for_slice() waits for this */
+    h->aec.gb = NULL;
+
+    seek_to_start_code(h, h->aec_start);
 }
 
 /**
@@ -1136,16 +1173,17 @@ static int decode_residual(AVSContext *h, const struct dec_2dvlc *r,
 
 static inline int decode_residual_chroma(AVSContext *h)
 {
-    const int qp = ff_cavs_chroma_qp[h->qp];
+    const int qp_cb = ff_cavs_chroma_qp_of(h, h->qp, 0);
+    const int qp_cr = ff_cavs_chroma_qp_of(h, h->qp, 1);
     int ret;
 
     if (h->cbp & (1 << 4)) {
-        ret = decode_residual(h, chroma_dec, 0, 1, qp, h->cu, h->c_stride);
+        ret = decode_residual(h, chroma_dec, 0, 1, qp_cb, h->cu, h->c_stride);
         if (ret < 0)
             return ret;
     }
     if (h->cbp & (1 << 5)) {
-        ret = decode_residual(h, chroma_dec, 0, 1, qp, h->cv, h->c_stride);
+        ret = decode_residual(h, chroma_dec, 0, 1, qp_cr, h->cv, h->c_stride);
         if (ret < 0)
             return ret;
     }
@@ -1386,7 +1424,11 @@ static int decode_mb_p(AVSContext *h, enum cavs_mb mb_type)
     set_inter_mb_ctx(h, mb_type, mb_type == P_SKIP);
     switch (mb_type) {
     case P_SKIP:
-        MV(MV_FWD_X0, MV_FWD_C2, MV_PRED_PSKIP,  BLK_16X16, h->ref_base[0]);
+        /* PFieldSkip predicts from the reference marked 1, the same
+         * parity field of the previous frame (9.9.1 a) 1))
+         */
+        MV(MV_FWD_X0, MV_FWD_C2, MV_PRED_PSKIP,  BLK_16X16,
+           h->ref_base[0] + h->p_field_skip);
         break;
     case P_16X16:
         REF(ref[0], 0, MV_FWD_X0);
@@ -1715,23 +1757,37 @@ static inline int check_for_slice(AVSContext *h)
     /* an AEC slice ends with its stuffing bit, not at a start code (7.2.4) */
     if (h->aec_enable && h->aec.gb)
         return 0;
-    align = (-get_bits_count(gb)) & 7;
-    /* check for stuffing byte */
-    if (!align && (show_bits(gb, 8) == 0x80))
-        align = 8;
-    if ((show_bits_long(gb, 24 + align) & 0xFFFFFF) == 0x000001) {
+    for (;;) {
         GetBitContext peek;
         int stc;
 
+        align = (-get_bits_count(gb)) & 7;
+        /* check for stuffing byte */
+        if (!align && (show_bits(gb, 8) == 0x80))
+            align = 8;
+        if ((show_bits_long(gb, 24 + align) & 0xFFFFFF) != 0x000001)
+            return 0;
         if (!is_start_code_offset(h, (get_bits_count(gb) + align) >> 3))
             return 0;
         peek = *gb;
         skip_bits_long(&peek, 24 + align);
         stc = get_bits(&peek, 8);
-        /* any other unit ends the picture's data; leave it to the caller */
         if (stc > (SLICE_MAX_START_CODE & 0xFF)) {
-            h->pic_data_end = 1;
-            return 0;
+            /* video_sequence() places extension_and_user_data(1) between
+             * the picture header and picture_data() (table 13)
+             */
+            if (stc != (USER_START_CODE & 0xFF) &&
+                stc != (EXT_START_CODE  & 0xFF)) {
+                /* any other unit ends the picture's data; leave it to the
+                 * caller */
+                h->pic_data_end = 1;
+                return 0;
+            }
+            if (!seek_to_start_code(h, get_bits_count(&peek) >> 3)) {
+                h->pic_data_end = 1;
+                return 0;
+            }
+            continue;
         }
         *gb    = peek;
         h->stc = stc;
@@ -1747,7 +1803,6 @@ static inline int check_for_slice(AVSContext *h)
         }
         return 1;
     }
-    return 0;
 }
 
 /*****************************************************************************
@@ -1835,6 +1890,111 @@ static int set_ref_list(AVSContext *h)
             return AVERROR_INVALIDDATA;
         }
     }
+    return 0;
+}
+
+/**
+ * Read the weighted quantization parameters of a picture header (tables 21
+ * and 22) and build WeightingQuantMatrix8x8 (9.2, 9.4.9).
+ */
+static int decode_weighting_quant(AVSContext *h)
+{
+    /* WeightingQuantParamDefault, WeightingQuantParamBase1 and
+     * WeightingQuantParamBase2 (9.2): the bases of wqP[0], wqP[1] and wqP[2].
+     * The fourth set is for the reserved index 3, see below.
+     */
+    static const uint8_t wq_param[4][6] = {
+        { 128,  98, 106, 116, 116, 128 },
+        { 135, 143, 143, 160, 160, 213 },
+        { 128,  98, 106, 116, 116, 128 },
+        { 128, 128, 128, 128, 128, 128 },
+    };
+    /* wqM8x8 of the three models (9.2 c)), as indices into wqP. The figures
+     * of 9.5 print the column number i across and the row number j down,
+     * so these are read the same way: raster order of the block.
+     * The fourth layout is for the reserved model 3, see below.
+     */
+    static const uint8_t wq_model[4][64] = {
+        {
+            0, 0, 0, 4, 4, 4, 5, 5,
+            0, 0, 3, 3, 3, 3, 5, 5,
+            0, 3, 2, 2, 1, 1, 5, 5,
+            4, 3, 2, 2, 1, 5, 5, 5,
+            4, 3, 1, 1, 5, 5, 5, 5,
+            4, 3, 1, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+        }, {
+            0, 0, 0, 4, 4, 4, 5, 5,
+            0, 0, 4, 4, 4, 4, 5, 5,
+            0, 3, 2, 2, 2, 1, 5, 5,
+            3, 3, 2, 2, 1, 5, 5, 5,
+            3, 3, 2, 1, 5, 5, 5, 5,
+            3, 3, 1, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+        }, {
+            0, 0, 0, 4, 4, 3, 5, 5,
+            0, 0, 4, 4, 3, 2, 5, 5,
+            0, 4, 4, 3, 2, 1, 5, 5,
+            4, 4, 3, 2, 1, 5, 5, 5,
+            4, 3, 2, 1, 5, 5, 5, 5,
+            3, 2, 1, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+        }, {
+            0, 0, 0, 3, 2, 1, 5, 5,
+            0, 0, 4, 3, 2, 1, 5, 5,
+            0, 4, 4, 3, 2, 1, 5, 5,
+            3, 3, 3, 3, 2, 5, 5, 5,
+            2, 2, 2, 2, 5, 5, 5, 5,
+            1, 1, 1, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+            5, 5, 5, 5, 5, 5, 5, 5,
+        },
+    };
+    GetBitContext *gb = &h->gb;
+    uint8_t permutation[64];
+    uint8_t param[6];
+    int index, model;
+
+    skip_bits1(gb);                     //reserved_bits
+    if (!get_bits1(gb)) {               //chroma_quant_param_disable
+        for (int i = 0; i < 2; i++) {
+            int delta = get_se_golomb(gb);
+            if (delta < -16 || delta > 16) {
+                av_log(h->avctx, AV_LOG_ERROR,
+                       "chroma_quant_param_delta %d out of range\n", delta);
+                return AVERROR_INVALIDDATA;
+            }
+            h->chroma_qp_delta[i] = delta;
+        }
+    }
+    index = get_bits(gb, 2);            //weighting_quant_param_index
+    model = get_bits(gb, 2);            //weighting_quant_model
+    /* GY/T 257.1 reserves index 3 and model 3 (7.2.3.1). They are decoded
+     * as the GDM reference decoder is reported to: index 3 is a flat set
+     * without deltas, model 3 a fourth layout.
+     */
+    /* wqP[index]; only that set is used (9.4.9) */
+    memcpy(param, wq_param[index], sizeof(param));
+    if (index == 1 || index == 2) {
+        for (int i = 0; i < 6; i++) {
+            int delta = get_se_golomb(gb);
+            if (delta < -param[i] || delta > 255 - param[i]) {
+                av_log(h->avctx, AV_LOG_ERROR,
+                       "weighting_quant_param_delta %d out of range\n", delta);
+                return AVERROR_INVALIDDATA;
+            }
+            param[i] += delta;
+        }
+    }
+    if (get_bits_left(gb) < 0)
+        return AVERROR_INVALIDDATA;
+
+    ff_init_scantable_permutation(permutation, h->cdsp.idct_perm);
+    for (int i = 0; i < 64; i++)
+        h->wq_matrix[permutation[i]] = param[wq_model[model][i]];
     return 0;
 }
 
@@ -1959,23 +2119,24 @@ static int decode_pic(AVSContext *h)
 
     /* AWQ parameters and aec_enable end the header (tables 21, 22) */
     h->aec_enable = 0;
+    h->weighting_quant = 0;
+    h->chroma_qp_delta[0] = h->chroma_qp_delta[1] = 0;
     if (h->profile == AV_PROFILE_CAVS_BROADCASTING) {
-        if (get_bits1(&h->gb)) { //weighting_quant_flag
-            avpriv_request_sample(h->avctx, "Adaptive weighted quantization");
-            return AVERROR_PATCHWELCOME;
+        h->weighting_quant = get_bits1(&h->gb);
+        if (h->weighting_quant) {
+            ret = decode_weighting_quant(h);
+            if (ret < 0)
+                return ret;
         }
         h->aec_enable = get_bits1(&h->gb);
     }
 
     /* in a frame picture the field derivations reduce to the frame ones
-     * (9.9.1 b) 3)); PFieldSkip of 9.9.1 a) 1) is not implemented */
+     * (9.9.1 b) 3)) */
     h->b_field_enhanced = pb_field_enhanced_flag && !h->pic_structure &&
                           h->cur.f->pict_type == AV_PICTURE_TYPE_B;
-    if (pb_field_enhanced_flag && !h->pic_structure &&
-        h->cur.f->pict_type == AV_PICTURE_TYPE_P) {
-        avpriv_request_sample(h->avctx, "Enhanced field coded P picture");
-        return AVERROR_PATCHWELCOME;
-    }
+    h->p_field_skip     = pb_field_enhanced_flag && !h->pic_structure &&
+                          h->cur.f->pict_type == AV_PICTURE_TYPE_P;
 
     if (!h->progressive) {
         h->cur.f->flags |= AV_FRAME_FLAG_INTERLACED;

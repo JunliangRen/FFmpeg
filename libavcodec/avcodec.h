@@ -678,6 +678,9 @@ typedef struct AVCodecContext {
      *   output format.
      * - decoding: Set by libavcodec, can be set by the user to propagate the
      *   color range to components reading from the decoder context.
+     *
+     * @note This field is ignored for floating point pixel formats, which
+     *       are always full range. See AVColorRange.
      */
     enum AVColorRange color_range;
 
@@ -988,14 +991,18 @@ typedef struct AVCodecContext {
 #endif
 
     /**
-     * minimum MB Lagrange multiplier
+     * minimum MB Lagrange multiplier, 0 for automatic.
+     * With MPEG-2 nonlinear quantization, automatic limits follow the picture
+     * limits including picture-type factors. Otherwise the default is 2*FF_QP2LAMBDA.
      * - encoding: Set by user.
      * - decoding: unused
      */
     int mb_lmin;
 
     /**
-     * maximum MB Lagrange multiplier
+     * maximum MB Lagrange multiplier, 0 for automatic.
+     * With MPEG-2 nonlinear quantization, automatic limits follow the picture
+     * limits including picture-type factors. Otherwise the default is 31*FF_QP2LAMBDA.
      * - encoding: Set by user.
      * - decoding: unused
      */

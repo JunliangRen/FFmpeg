@@ -225,6 +225,9 @@ typedef struct AVVkFrameInternal {
      * re-signaled each time via a submit in vulkan_map_to_drm. */
     VkSemaphore drm_sync_sem;
 
+    /* Usage the images were created with, imports can differ from the context */
+    VkImageUsageFlags usage;
+
 #if CONFIG_CUDA
     /* Importing external memory into cuda is really expensive so we keep the
      * memory imported all the time */
@@ -760,7 +763,9 @@ static const VulkanOptExtension optional_instance_exts[] = {
 
 static const VulkanOptExtension optional_device_exts[] = {
     /* Misc or required by other extensions */
-    { VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,               FF_VK_EXT_PORTABILITY_SUBSET     },
+    /* Disabled in the registry and dropped from the headers, but existing
+     * portability implementations still expose it and require it enabled */
+    { "VK_KHR_portability_subset",                            FF_VK_EXT_PORTABILITY_SUBSET     },
     { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,                  FF_VK_EXT_PUSH_DESCRIPTOR        },
     { VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,              FF_VK_EXT_DEVICE_DRM             },
     { VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,              FF_VK_EXT_ATOMIC_FLOAT           },
@@ -2403,6 +2408,51 @@ static int alloc_mem(AVHWDeviceContext *ctx, VkMemoryRequirements *req,
     return 0;
 }
 
+#if CONFIG_CUDA
+static void vulkan_free_internal_cuda(AVVkFrameInternal *internal)
+{
+    AVHWFramesContext *cuda_fc;
+    AVHWDeviceContext *cuda_cu;
+    AVCUDADeviceContext *cuda_dev;
+    AVCUDADeviceContextInternal *cu_internal;
+    CudaFunctions *cu;
+    int planes;
+
+    if (!internal->cuda_fc_ref)
+        return;
+
+    cuda_fc = (AVHWFramesContext *)internal->cuda_fc_ref->data;
+    planes = av_pix_fmt_count_planes(cuda_fc->sw_format);
+    cuda_cu = cuda_fc->device_ctx;
+    cuda_dev = cuda_cu->hwctx;
+    cu_internal = cuda_dev->internal;
+    cu = cu_internal->cuda_dl;
+
+    for (int i = 0; i < planes; i++) {
+        if (internal->cu_sem[i])
+            CHECK_CU(cu->cuDestroyExternalSemaphore(internal->cu_sem[i]));
+        if (internal->cu_mma[i])
+            CHECK_CU(cu->cuMipmappedArrayDestroy(internal->cu_mma[i]));
+        if (internal->ext_mem[i])
+            CHECK_CU(cu->cuDestroyExternalMemory(internal->ext_mem[i]));
+        internal->cu_sem[i]   = NULL;
+        internal->cu_mma[i]   = NULL;
+        internal->cu_array[i] = NULL;
+        internal->ext_mem[i]  = NULL;
+#ifdef _WIN32
+        if (internal->ext_sem_handle[i])
+            CloseHandle(internal->ext_sem_handle[i]);
+        if (internal->ext_mem_handle[i])
+            CloseHandle(internal->ext_mem_handle[i]);
+        internal->ext_sem_handle[i] = NULL;
+        internal->ext_mem_handle[i] = NULL;
+#endif
+    }
+
+    av_buffer_unref(&internal->cuda_fc_ref);
+}
+#endif
+
 static void vulkan_free_internal(VulkanDevicePriv *p, AVVkFrame *f)
 {
     av_unused AVVkFrameInternal *internal = f->internal;
@@ -2412,31 +2462,7 @@ static void vulkan_free_internal(VulkanDevicePriv *p, AVVkFrame *f)
         return;
 
 #if CONFIG_CUDA
-    if (internal->cuda_fc_ref) {
-        AVHWFramesContext *cuda_fc = (AVHWFramesContext *)internal->cuda_fc_ref->data;
-        int planes = av_pix_fmt_count_planes(cuda_fc->sw_format);
-        AVHWDeviceContext *cuda_cu = cuda_fc->device_ctx;
-        AVCUDADeviceContext *cuda_dev = cuda_cu->hwctx;
-        AVCUDADeviceContextInternal *cu_internal = cuda_dev->internal;
-        CudaFunctions *cu = cu_internal->cuda_dl;
-
-        for (int i = 0; i < planes; i++) {
-            if (internal->cu_sem[i])
-                CHECK_CU(cu->cuDestroyExternalSemaphore(internal->cu_sem[i]));
-            if (internal->cu_mma[i])
-                CHECK_CU(cu->cuMipmappedArrayDestroy(internal->cu_mma[i]));
-            if (internal->ext_mem[i])
-                CHECK_CU(cu->cuDestroyExternalMemory(internal->ext_mem[i]));
-#ifdef _WIN32
-            if (internal->ext_sem_handle[i])
-                CloseHandle(internal->ext_sem_handle[i]);
-            if (internal->ext_mem_handle[i])
-                CloseHandle(internal->ext_mem_handle[i]);
-#endif
-        }
-
-        av_buffer_unref(&internal->cuda_fc_ref);
-    }
+    vulkan_free_internal_cuda(internal);
 #endif
 
     if (internal->drm_sync_sem != VK_NULL_HANDLE)
@@ -2797,6 +2823,7 @@ static int create_frame(AVHWFramesContext *hwfc, AVVkFrame **frame,
         av_log(ctx, AV_LOG_ERROR, "Unable to allocate memory for AVVkFrame!\n");
         return AVERROR(ENOMEM);
     }
+    f->internal->usage = usage;
 
     // TODO: check width and height for alignment in case of multiplanar (must be mod-2 if subsampled)
 
@@ -3323,7 +3350,8 @@ static int vulkan_frames_init(AVHWFramesContext *hwfc)
             hwctx->usage |= supported_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
 
         /* Enables encoding of images, if supported by format and extensions */
-        if ((supported_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+        if (!(hwctx->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) &&
+            (supported_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
             (p->vkctx.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
             (p->vkctx.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
             hwctx->usage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
@@ -3721,6 +3749,7 @@ static int vulkan_map_from_drm_frame_desc(AVHWFramesContext *hwfc, AVVkFrame **f
             goto fail;
         }
 
+        f->internal->usage = create_info.usage;
         f->queue_family[i] = VK_QUEUE_FAMILY_EXTERNAL;
         f->layout[i] = create_info.initialLayout;
         f->access[i] = 0x0;
@@ -3922,12 +3951,19 @@ static int vulkan_map_from_drm_frame_sync(AVHWFramesContext *hwfc, AVFrame *dst,
                                     drm_sync_sem, desc->nb_objects,
                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1);
 
+        /* No reference to the mapping: it references this frames context,
+         * which owns compute_exec. Unmapping waits on the frame's semaphores. */
+        AVFrame map_frame = {
+            .data[0]       = dst->data[0],
+            .hw_frames_ctx = dst->hw_frames_ctx,
+        };
+
         /* The imported DRM sync file only orders the external data, not this
          * frame's earlier use by FFmpeg. The frame may be recycled from the
          * pool while it is still in flight (and last used on another queue),
          * so the map waits on its last signal, at ALL_COMMANDS, to be ordered
          * after that previous use. */
-        err = ff_vk_exec_add_dep_frame(&p->vkctx, exec, dst,
+        err = ff_vk_exec_add_dep_frame(&p->vkctx, exec, &map_frame,
                                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         if (err < 0) {
@@ -3935,7 +3971,7 @@ static int vulkan_map_from_drm_frame_sync(AVHWFramesContext *hwfc, AVFrame *dst,
             return err;
         }
 
-        ff_vk_frame_barrier(&p->vkctx, exec, dst, img_bar, &nb_img_bar,
+        ff_vk_frame_barrier(&p->vkctx, exec, &map_frame, img_bar, &nb_img_bar,
                             VK_PIPELINE_STAGE_2_NONE,
                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                             ((flags & AV_HWFRAME_MAP_READ) ?
@@ -4275,7 +4311,9 @@ static int vulkan_export_to_cuda(AVHWFramesContext *hwfc,
     return 0;
 
 fail:
-    vulkan_free_internal(p, dst_f);
+    /* Only the import failed: the frame is still valid and stays in its pool,
+     * and the next transfer starts the import over. */
+    vulkan_free_internal_cuda(dst_int);
     return err;
 }
 
@@ -4286,7 +4324,6 @@ static int vulkan_transfer_data_from_cuda(AVHWFramesContext *hwfc,
     CUcontext dummy;
     AVVkFrame *dst_f;
     AVVkFrameInternal *dst_int;
-    VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
     VulkanFramesPriv *fp = hwfc->hwctx;
     const int planes = av_pix_fmt_count_planes(hwfc->sw_format);
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(hwfc->sw_format);
@@ -4312,10 +4349,8 @@ static int vulkan_transfer_data_from_cuda(AVHWFramesContext *hwfc,
         return err;
 
     err = vulkan_export_to_cuda(hwfc, src->hw_frames_ctx, dst);
-    if (err < 0) {
-        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
-        return err;
-    }
+    if (err < 0)
+        goto fail;
 
     dst_int = dst_f->internal;
 
@@ -4366,9 +4401,11 @@ static int vulkan_transfer_data_from_cuda(AVHWFramesContext *hwfc,
     return err = prepare_frame(hwfc, &fp->upload_exec, dst_f, PREP_MODE_EXTERNAL_IMPORT);
 
 fail:
+    /* Commands queued before the failure may still use the image, and the
+     * frame stays usable, so return it the way a successful transfer does. */
+    CHECK_CU(cu->cuStreamSynchronize(cuda_dev->stream));
     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
-    vulkan_free_internal(p, dst_f);
-    av_buffer_unref(&dst->buf[0]);
+    prepare_frame(hwfc, &fp->upload_exec, dst_f, PREP_MODE_EXTERNAL_IMPORT);
     return err;
 }
 #endif
@@ -4721,7 +4758,7 @@ static int vulkan_map_from(AVHWFramesContext *hwfc, AVFrame *dst,
 
 static int copy_buffer_data(AVHWFramesContext *hwfc, FFVkBuffer *vkbuf,
                             AVFrame *swf, VkBufferImageCopy *region,
-                            int planes, int upload)
+                            int planes, int width, int upload)
 {
     int err;
     VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
@@ -4730,7 +4767,7 @@ static int copy_buffer_data(AVHWFramesContext *hwfc, FFVkBuffer *vkbuf,
     /* Copy only the visible bytes of each row, the last row of a plane
      * does not have to extend to the full linesize. */
     for (int i = 0; i < planes; i++) {
-        bytewidth[i] = av_image_get_linesize(swf->format, swf->width, i);
+        bytewidth[i] = av_image_get_linesize(swf->format, width, i);
         if (bytewidth[i] < 0)
             return bytewidth[i];
     }
@@ -4774,7 +4811,6 @@ static int get_plane_buf(AVHWFramesContext *hwfc, FFVkBuffer **dst,
                          AVFrame *swf, VkBufferImageCopy *region, int upload)
 {
     int err;
-    uint32_t p_w, p_h;
     VulkanFramesPriv *fp = hwfc->hwctx;
     VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
     const int planes = av_pix_fmt_count_planes(swf->format);
@@ -4783,19 +4819,11 @@ static int get_plane_buf(AVHWFramesContext *hwfc, FFVkBuffer **dst,
 
     size_t buf_offset = 0;
     for (int i = 0; i < planes; i++) {
-        get_plane_wh(&p_w, &p_h, swf->format, swf->width, swf->height, i);
+        region[i].bufferOffset = buf_offset;
+        region[i].bufferRowLength = FFALIGN(FFABS(swf->linesize[i]),
+                                            p->props.properties.limits.optimalBufferCopyRowPitchAlignment);
 
-        region[i] = (VkBufferImageCopy) {
-            .bufferOffset = buf_offset,
-            .bufferRowLength = FFALIGN(FFABS(swf->linesize[i]),
-                                       p->props.properties.limits.optimalBufferCopyRowPitchAlignment),
-            .bufferImageHeight = p_h,
-            .imageSubresource.layerCount = 1,
-            .imageExtent = (VkExtent3D){ p_w, p_h, 1 },
-            /* Rest of the fields adjusted/filled in later */
-        };
-
-        buf_offset += FFALIGN(p_h*region[i].bufferRowLength,
+        buf_offset += FFALIGN(region[i].bufferImageHeight*region[i].bufferRowLength,
                               p->props.properties.limits.optimalBufferCopyOffsetAlignment);
     }
 
@@ -5000,7 +5028,6 @@ static int vulkan_transfer_frame(AVHWFramesContext *hwfc,
 {
     int err;
     VulkanFramesPriv *fp = hwfc->hwctx;
-    AVVulkanFramesContext *hwctx = &fp->p;
     VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
     FFVulkanFunctions *vk = &p->vkctx.vkfn;
 
@@ -5031,7 +5058,10 @@ static int vulkan_transfer_frame(AVHWFramesContext *hwfc,
     if (swf->width > hwfc->width || swf->height > hwfc->height)
         return AVERROR(EINVAL);
 
-    int host_copy = hwctx->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+    /* Only images we created with host transfer usage, not imports or
+     * images supplied by the user */
+    int host_copy = hwf_vk->internal &&
+                    (hwf_vk->internal->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT);
     int host_map = p->vkctx.extensions & FF_VK_EXT_EXTERNAL_HOST_MEMORY &&
                    !p->avoid_host_import;
 
@@ -5061,9 +5091,13 @@ static int vulkan_transfer_frame(AVHWFramesContext *hwfc,
     if (host_copy)
         return vulkan_transfer_host(hwfc, hwf, swf, upload);
 
-    for (int i = 0; i < av_pix_fmt_count_planes(swf->format); i++) {
+    /* hwdownload allocates at the frames context size, imports can be smaller */
+    int width  = FFMIN(swf->width,  hwf->width);
+    int height = FFMIN(swf->height, hwf->height);
+
+    for (int i = 0; i < planes; i++) {
         uint32_t p_w, p_h;
-        get_plane_wh(&p_w, &p_h, swf->format, swf->width, swf->height, i);
+        get_plane_wh(&p_w, &p_h, swf->format, width, height, i);
 
         /* Buffer region for this plane */
         region[i] = (VkBufferImageCopy) {
@@ -5090,7 +5124,7 @@ static int vulkan_transfer_frame(AVHWFramesContext *hwfc,
         nb_bufs = 1;
 
         if (upload) {
-            err = copy_buffer_data(hwfc, bufs[0], swf, region, planes, 1);
+            err = copy_buffer_data(hwfc, bufs[0], swf, region, planes, width, 1);
             if (err < 0)
                 goto end;
         }
@@ -5170,7 +5204,7 @@ static int vulkan_transfer_frame(AVHWFramesContext *hwfc,
     if (err >= 0 && !upload) {
         ff_vk_exec_wait(&p->vkctx, exec);
         if (!host_mapped)
-            err = copy_buffer_data(hwfc, bufs[0], swf, region, planes, 0);
+            err = copy_buffer_data(hwfc, bufs[0], swf, region, planes, width, 0);
     }
 
 end:
@@ -5214,7 +5248,6 @@ static int vulkan_transfer_data_to_cuda(AVHWFramesContext *hwfc, AVFrame *dst,
     CUcontext dummy;
     AVVkFrame *dst_f;
     AVVkFrameInternal *dst_int;
-    VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
     VulkanFramesPriv *fp = hwfc->hwctx;
     const int planes = av_pix_fmt_count_planes(hwfc->sw_format);
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(hwfc->sw_format);
@@ -5240,10 +5273,8 @@ static int vulkan_transfer_data_to_cuda(AVHWFramesContext *hwfc, AVFrame *dst,
         return err;
 
     err = vulkan_export_to_cuda(hwfc, dst->hw_frames_ctx, src);
-    if (err < 0) {
-        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
-        return err;
-    }
+    if (err < 0)
+        goto fail;
 
     dst_int = dst_f->internal;
 
@@ -5294,9 +5325,11 @@ static int vulkan_transfer_data_to_cuda(AVHWFramesContext *hwfc, AVFrame *dst,
     return prepare_frame(hwfc, &fp->upload_exec, dst_f, PREP_MODE_EXTERNAL_IMPORT);
 
 fail:
+    /* Commands queued before the failure may still use the image, and the
+     * frame stays usable, so return it the way a successful transfer does. */
+    CHECK_CU(cu->cuStreamSynchronize(cuda_dev->stream));
     CHECK_CU(cu->cuCtxPopCurrent(&dummy));
-    vulkan_free_internal(p, dst_f);
-    av_buffer_unref(&dst->buf[0]);
+    prepare_frame(hwfc, &fp->upload_exec, dst_f, PREP_MODE_EXTERNAL_IMPORT);
     return err;
 }
 #endif

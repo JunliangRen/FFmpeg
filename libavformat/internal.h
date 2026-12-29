@@ -130,6 +130,22 @@ typedef struct FFFormatContext {
      * scoped to this context.
      */
     struct CurlLoop *curl_loop;
+
+    /**
+     * Set while a seek with AVSEEK_FLAG_PREROLL runs, for a demuxer to land
+     * on a keyframe from which the pictures are whole at the target. The
+     * flag itself is not passed to the demuxer.
+     */
+    int seek_has_preroll_flag;
+    /**
+     * The requested timestamp of that seek, before the pre-roll moves it
+     * back, and its lower bound, INT64_MIN when it has none, in the time
+     * base of the seek. The first whole picture decoded from the keyframe
+     * must come between them.
+     */
+    int64_t seek_ts;
+    int64_t seek_min_ts;
+    AVRational seek_time_base;
 } FFFormatContext;
 
 static av_always_inline FFFormatContext *ffformatcontext(AVFormatContext *s)
@@ -245,11 +261,17 @@ typedef struct FFStream {
 
     /**
      * Set by a seek, cleared on the next packet of the stream, which gets in
-     * skip_samples the rest of the priming if it is inside it, and unless it
-     * is the first packet of the stream, at least the seek pre-roll of the
-     * codec. After the priming, a seek to the start of the stream gets none.
+     * skip_samples the rest of the priming if it is inside it, and when
+     * seek_preroll is set and it is not the first packet of the stream, at
+     * least the seek pre-roll of the codec. After the priming, a seek to the
+     * start of the stream gets none.
      */
     int seek_discard;
+
+    /**
+     * Set with seek_discard when the seek had AVSEEK_FLAG_PREROLL.
+     */
+    int seek_preroll;
 
     /**
      * Set with seek_discard when the target of the seek is at or before the
@@ -338,6 +360,8 @@ typedef struct FFStream {
 
     /* av_read_frame() support */
     enum AVStreamParseType need_parsing;
+    /** The buffered parser output already had its leading-only skip removed. */
+    int parse_skip_filtered;
     struct AVCodecParserContext *parser;
 
     /**

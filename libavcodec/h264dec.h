@@ -553,6 +553,8 @@ typedef struct H264Context {
 
     int has_recovery_point;
 
+    int film_grain_warning_shown;
+
     int missing_fields;
 
     /* for frame threading, this is set to 1
@@ -569,6 +571,15 @@ typedef struct H264Context {
      * cropping */
     int width_from_caller;
     int height_from_caller;
+    int has_b_frames_from_caller;
+
+    struct {
+        uint32_t seen[MAX_SPS_COUNT + 1]; ///< includes the active SPS
+        int count;         ///< one past capacity once history is incomplete
+        int max_depth;     ///< highest depth saved over the decoder lifetime
+        int can_reset;     ///< no successful SPS setup since open or flush
+        uint32_t active_crc; ///< last successfully set up SPS payload
+    } sps_history;
 
     int enable_er;
     ERContext er;

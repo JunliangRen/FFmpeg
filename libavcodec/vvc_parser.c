@@ -56,6 +56,12 @@ typedef struct VVCParserContext {
     AuDetector au_detector;
 
     int parsed_extradata;
+
+    int recovered, picture_recovered;
+    /* Whether the parser started at a CRA picture, whose RASL pictures a
+     * decoder does not output. */
+    int skip_rasl;
+    int recovery_poc;
 } VVCParserContext;
 
 static const enum AVPixelFormat pix_fmts_8bit[] = {
@@ -68,6 +74,21 @@ static const enum AVPixelFormat pix_fmts_10bit[] = {
     AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10
 };
 
+static const enum AVPixelFormat pix_fmts_12bit[] = {
+    AV_PIX_FMT_GRAY12, AV_PIX_FMT_YUV420P12,
+    AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12
+};
+
+static const enum AVPixelFormat pix_fmts_14bit[] = {
+    AV_PIX_FMT_GRAY14, AV_PIX_FMT_YUV420P14,
+    AV_PIX_FMT_YUV422P14, AV_PIX_FMT_YUV444P14
+};
+
+static const enum AVPixelFormat pix_fmts_16bit[] = {
+    AV_PIX_FMT_GRAY16, AV_PIX_FMT_YUV420P16,
+    AV_PIX_FMT_YUV422P16, AV_PIX_FMT_YUV444P16
+};
+
 static int get_format(const H266RawSPS *sps)
 {
     switch (sps->sps_bitdepth_minus8) {
@@ -75,6 +96,12 @@ static int get_format(const H266RawSPS *sps)
         return pix_fmts_8bit[sps->sps_chroma_format_idc];
     case 2:
         return pix_fmts_10bit[sps->sps_chroma_format_idc];
+    case 4:
+        return pix_fmts_12bit[sps->sps_chroma_format_idc];
+    case 6:
+        return pix_fmts_14bit[sps->sps_chroma_format_idc];
+    case 8:
+        return pix_fmts_16bit[sps->sps_chroma_format_idc];
     }
     return AV_PIX_FMT_NONE;
 }
@@ -209,7 +236,9 @@ static void get_slice_poc(VVCParserContext *s, int *poc,
     AuDetector *d = &s->au_detector;
     max_poc_lsb = 1 << (sps->sps_log2_max_pic_order_cnt_lsb_minus4 + 4);
     poc_lsb = ph->ph_pic_order_cnt_lsb;
-    if (IS_IDR(slice->nal_unit_header.nal_unit_type)) {
+    // The first picture starts a CLVS with NoOutputBeforeRecoveryFlag.
+    if (IS_IDR(slice->nal_unit_header.nal_unit_type) ||
+        d->prev_tid0_poc == INT_MAX) {
         if (ph->ph_poc_msb_cycle_present_flag)
             poc_msb = ph->ph_poc_msb_cycle_val * max_poc_lsb;
         else
@@ -320,6 +349,30 @@ error:
     return ret;
 }
 
+/**
+ * Track recovery as the decoder does: from the first picture on when it is
+ * an IDR or CRA picture, or from the first picture whose POC reaches the
+ * recovery point when it is a GDR picture.
+ */
+static void update_recovery(VVCParserContext *ctx, const PuInfo *info, int poc)
+{
+    int nut = info->slice->header.nal_unit_header.nal_unit_type;
+
+    if (IS_IDR(nut) || nut == VVC_CRA_NUT) {
+        ctx->skip_rasl = nut == VVC_CRA_NUT && ctx->recovered < 0;
+        ctx->recovered = 1;
+    } else if (nut == VVC_GDR_NUT && ctx->recovered < 0) {
+        uint32_t cnt = info->ph->ph_recovery_poc_cnt;
+
+        ctx->recovery_poc = av_sat_add32(poc, FFMIN(cnt, INT_MAX));
+        ctx->recovered    = 0;
+    }
+    if (!ctx->recovered && poc >= ctx->recovery_poc)
+        ctx->recovered = 1;
+    ctx->picture_recovered = ctx->skip_rasl && nut == VVC_RASL_NUT ?
+                             0 : ctx->recovered;
+}
+
 static int append_au(AVPacket *pkt, const uint8_t *buf, int buf_size)
 {
     int offset = pkt->size;
@@ -369,6 +422,7 @@ static int parse_nal_units(AVCodecParserContext *s, const uint8_t *buf,
         goto end;
     }
     if (is_au_start(ctx, &info, avctx)) {
+        update_recovery(ctx, &info, ctx->au_detector.prev_poc);
         set_parser_ctx(s, avctx, &info);
         av_packet_move_ref(&ctx->last_au, &ctx->au);
     } else {
@@ -478,6 +532,13 @@ static const CodedBitstreamUnitType decompose_unit_types[] = {
     VVC_AUD_NUT,
 };
 
+static int vvc_parser_full_picture(const AVCodecParserContext *s)
+{
+    const VVCParserContext *ctx = s->priv_data;
+
+    return ctx->picture_recovered;
+}
+
 static av_cold int vvc_parser_init(AVCodecParserContext *s)
 {
     VVCParserContext *ctx = s->priv_data;
@@ -487,6 +548,7 @@ static av_cold int vvc_parser_init(AVCodecParserContext *s)
     if (ret < 0)
         return ret;
     au_detector_init(&ctx->au_detector);
+    ctx->recovered = ctx->picture_recovered = -1;
 
     ctx->cbc->decompose_unit_types    = decompose_unit_types;
     ctx->cbc->nb_decompose_unit_types = FF_ARRAY_ELEMS(decompose_unit_types);
@@ -512,4 +574,5 @@ const FFCodecParser ff_vvc_parser = {
     .init           = vvc_parser_init,
     .close          = vvc_parser_close,
     .parse          = vvc_parser_parse,
+    .full_picture   = vvc_parser_full_picture,
 };

@@ -3876,6 +3876,16 @@ ffmpeg -i INPUT -af atrim=end_sample=1000
 
 @end itemize
 
+The read-only AVOption @option{duration_end_pts} reports the exclusive
+cutoff established by @option{duration}, in samples. It returns
+@code{AV_NOPTS_VALUE} until a representable duration cutoff is established.
+
+@subsection Commands
+
+The @option{end_pts} command replaces the timestamp end boundary, including
+one initialized with @option{end}. Other end constraints, such as
+@option{duration}, continue to apply.
+
 @section axcorrelate
 Calculate normalized windowed cross-correlation between two input audio streams.
 
@@ -11707,7 +11717,9 @@ Deinterlace the input video using D3D12 hardware-accelerated video processing.
 
 This filter uses the DirectX 12 Video Processor to perform deinterlacing on
 GPU, supporting both simple bob and driver-defined advanced (motion-adaptive)
-algorithms. It requires the input to be in @code{d3d12} hardware pixel format.
+algorithms. It requires @code{d3d12} hardware frames backed by NV12, P010 or P012.
+The first frame's color properties must map to a DXGI color space
+supported by the video processor.
 
 The filter automatically queries the hardware for the required number of
 temporal reference frames (if needed) and manages a frame queue to supply them.
@@ -12324,18 +12336,30 @@ when the input format qualifies; no additional options are required.
 When the input format is not @code{AV_PIX_FMT_CUDA}, the backend uses
 the standard CPU tensor path.
 
+The common @option{input_dtype} option currently selects the LibTorch
+input tensor element type: @code{auto} (default), @code{float}, or
+@code{uint8}. @code{auto} tries to detect the type from the model graph
+and falls back to @code{float} if that fails; set
+@code{input_dtype=uint8} explicitly for a model requiring UINT8 input
+when auto-detection fails. Other backends do not currently use this
+option to override their input tensor type.
+
+For LibTorch software-frame processing, input and output tensors may
+be @code{float} or @code{uint8}. Processing CUDA-backed frames requires
+a model accepting @code{float} input and returning @code{float} output.
+
 @item onnx
 ONNX Runtime backend. To enable this backend you need to install the
 ONNX Runtime library (see @url{https://onnxruntime.ai/}) and configure
 FFmpeg with @code{--enable-libonnxruntime}.
 
 The current ONNX Runtime backend expects 4-D input and output tensors
-with NCHW layout and 32-bit floating-point element type (ONNX
-@code{FLOAT}); models with integer or other element types (e.g.
-@code{UINT8}) are not supported and will be rejected at load time.
-Models using NHWC layout or other ranks are not yet
-supported. Only single-input models are supported; the backend binds
-exactly one input tensor when running the model.
+with NCHW layout. For @code{dnn_processing}, both 32-bit floating-point
+(ONNX @code{FLOAT}) and 8-bit unsigned integer (ONNX @code{UINT8})
+element types are supported; other element types are not supported and
+will be rejected at load time. Models using NHWC layout or other ranks
+are not yet supported. Only single-input models are supported; the
+backend binds exactly one input tensor when running the model.
 
 The @option{input} and @option{output} options are optional for the
 ONNX Runtime backend; when they are omitted the backend resolves the
@@ -12366,6 +12390,15 @@ plane is copied or bilinearly upscaled on the GPU without going
 through the model. The output frames are D3D12 hardware frames, so they
 must either be consumed by a D3D12 encoder or downloaded explicitly with
 @code{hwdownload,format=nv12}.
+
+The @code{migraphx} device only accepts software frames: input and output
+tensors are passed to ONNX Runtime in host memory, and MIGraphX copies them
+to and from the GPU on every run. D3D12 hardware-frame input is not
+supported with @code{migraphx} and fails during configuration; use
+@option{device=dml} for the D3D12 zero-copy path. The @code{migraphx}
+device requires either ONNX Runtime 1.23 or later built with the MIGraphX
+execution provider, or a MIGraphX plugin execution provider library set
+with @option{ep_library}, such as the one Windows ML installs on Windows.
 
 @end table
 
@@ -12412,16 +12445,25 @@ and Torch backends.
 @item device
 Set the device to run the model. For the ONNX Runtime backend this selects the
 execution provider: @code{cpu} (default), @code{cuda} (NVIDIA GPU),
-@code{dml} (DirectML, Windows only) or @code{vitisai} (AMD Ryzen AI NPU).
+@code{dml} (DirectML, Windows only), @code{vitisai} (AMD Ryzen AI NPU) or
+@code{migraphx} (AMD GPU via MIGraphX).
 
 @item device_id
-Set the device index used by GPU execution providers (e.g. @code{cuda} or
-@code{dml}) for the ONNX Runtime backend. Default is 0.
+Set the device index used by GPU execution providers (e.g. @code{cuda},
+@code{dml} or @code{migraphx}) for the ONNX Runtime backend. Default is 0.
 
 @item threads_per_operation
 ONNX Runtime backend only. Set the number of CPU threads used per ONNX
 Runtime operator when running with @code{device=cpu}. Default is 0 (let
 ONNX Runtime choose automatically). Has no effect for GPU/NPU providers.
+
+@item ep_library
+ONNX Runtime backend only, used with @code{device=migraphx}. Set the path of
+a plugin execution provider library to register with ONNX Runtime, for
+example the @file{amdgpu-ep.dll} that Windows ML installs for AMD GPUs.
+Requires FFmpeg to be built against ONNX Runtime 1.22 or later. Native
+plugin execution requires ONNX Runtime 1.23 or later at run time; the
+selected plugin may require a newer runtime still.
 
 @end table
 
@@ -12480,6 +12522,16 @@ inference so that a software encoder can be used:
 ./ffmpeg -hwaccel d3d12va -hwaccel_output_format d3d12 -i input.mp4 \
   -vf dnn_processing=dnn_backend=onnx:model=sr_model.onnx:device=dml,hwdownload,format=nv12 \
   -y output.mp4
+@end example
+
+@item
+Run the same model on an AMD GPU with the MIGraphX execution provider
+that Windows ML installs. The package folder name depends on the installed
+version, and the @samp{:} of the drive letter has to be escaped:
+@example
+./ffmpeg -i input.mp4 -vf "format=grayf32,dnn_processing=dnn_backend=onnx:model=sr_model.onnx:device=migraphx\
+:ep_library='C\:/Program Files/WindowsApps/MicrosoftCorporationII.WinML.AMD.GPU.EP.1.8_1.8.65.0_x64__8wekyb3d8bbwe/ExecutionProvider/amdgpu-ep.dll'" \
+  -f null -
 @end example
 
 @item
@@ -15004,8 +15056,13 @@ Specify the engine used to run shaders.
 DirectX 11.
 
 @item dx12
-DirectX 12 (Default value).
+DirectX 12.
 @end table
+
+By default DirectX 11 is used when FFmpeg is built with D3D11VA support and
+the AMF context uses a DirectX 11 device with feature level 11_1 or higher,
+which the DirectX 11 engine requires. Otherwise, the AMF runtime default
+(DirectX 12) is used.
 
 @item enable
 Boolean value: enable/disable FRC. Dynamic value, can be altered at a runtime
@@ -19162,7 +19219,11 @@ Set the dropping threshold values.
 Values for @option{hi} and @option{lo} are for 8x8 pixel blocks and
 represent actual pixel value differences, so a threshold of 64
 corresponds to 1 unit of difference for each pixel, or the same spread
-out differently over the block.
+out differently over the block. They are expressed for 8-bit samples
+and are scaled by 2^(depth-8) for higher bit depth formats. For otherwise
+identical input, this preserves keep/drop decisions when the high bit
+depth samples are the corresponding 8-bit samples shifted left by
+depth-8.
 
 A frame is a candidate for dropping if no 8x8 blocks differ by more
 than a threshold of @option{hi}, and if no more than @option{frac} blocks (1
@@ -25236,6 +25297,16 @@ ffmpeg -i INPUT -vf trim=duration=1
 
 @end itemize
 
+The read-only AVOption @option{duration_end_pts} reports the exclusive
+cutoff established by @option{duration}, in input-link ticks. It returns
+@code{AV_NOPTS_VALUE} until a representable duration cutoff is established.
+
+@subsection Commands
+
+The @option{end_pts} command replaces the timestamp end boundary, including
+one initialized with @option{end}. Other end constraints, such as
+@option{duration}, continue to apply.
+
 @section unpremultiply
 Apply alpha unpremultiply effect to input video stream using first plane
 of second stream as alpha.
@@ -26383,9 +26454,26 @@ The larger the distance from the central point, the brighter the image becomes.
 This can be used to reverse a vignette effect, though there is no automatic
 detection to extract the lens @option{angle} and other settings (yet). It can
 also be used to create a burning effect.
+
+@item wavelet
+Like @samp{backward}, but the noise amplified in the dark areas is suppressed
+in a 9/7 wavelet domain, undecimated by default: detail coefficients are
+shrunk toward 0 according to the local attenuation and the @option{noise}
+level, while the low frequencies, which average over larger areas, are kept.
+It needs about 150 bytes of memory per pixel.
 @end table
 
 Default value is @samp{forward}.
+
+@item noise
+Set the standard deviation of the input noise in 8-bit levels, used by the
+@samp{wavelet} mode. Quantization alone contributes about 0.3-0.4.
+Default is @code{0.5}.
+
+@item decimated
+Use a decimated instead of an undecimated wavelet transform in the
+@samp{wavelet} mode. Several times faster and needs about 20 bytes of memory
+per pixel, the result has slightly more artifacts. Default is @code{0}.
 
 @item eval
 Set evaluation mode for the expressions (@option{angle}, @option{x0}, @option{y0}).
@@ -26554,6 +26642,32 @@ BT.709
 BT.2020
 
 @end table
+
+@item acceleration
+
+Select the preference for the hardware acceleration between compute hardware
+path and Video Processing Engine (VPE) hardware path. The accepted values are:
+@table @samp
+
+@item compute
+Explicitly use the compute path.
+
+@item vpe
+Use the Video Processing Engine (VPE) hardware path, falling back to the
+compute path if VPE is unavailable or the configuration is unsupported.
+
+@end table
+
+Note:
+
+VPE 1.0/1.1 hardware supports a limited set of pixel formats:
+@itemize
+@item
+Supported input pixel formats: bgra, rgba, argb, nv12, p010
+
+@item
+Supported output pixel formats: bgra, rgba, argb, rgbaf16
+@end itemize
 
 @item in_trc
 Override input transfer characteristics.
@@ -27842,6 +27956,17 @@ pixel format "yuv422p" @var{hsub} is 2 and @var{vsub} is 1.
 horizontal and vertical output chroma subsample values. For example for the
 pixel format "yuv422p" @var{hsub} is 2 and @var{vsub} is 1.
 @end table
+
+@subsection Examples
+
+Convert a full-range, 8-bit YCgCo input to RGB and extract its first frame as
+a PNG:
+@example
+ffmpeg -i input.mov -vf "zscale=matrixin=ycgco:rangein=full:matrix=gbr:range=full,format=gbrp" -frames:v 1 output.png
+@end example
+The planar RGB format @code{gbrp} makes @ref{zscale} perform the color
+conversion before the automatic conversion to a pixel format supported by
+the PNG encoder. Set @option{rangein} to match the input's actual range.
 
 @subsection Commands
 
@@ -30476,6 +30601,34 @@ To enable compilation of these filters you need to configure FFmpeg with
 
 To use QSV filters, you need to setup the QSV device correctly. For more information, please read @url{https://trac.ffmpeg.org/wiki/Hardware/QuickSync}
 
+@section vpp_qsv
+Apply Quick Sync Video VPP filters.
+
+The following options are relevant to AI super resolution:
+
+@table @option
+@item ai_sr
+Enable AI super resolution. The default is disabled. The option is available
+in builds compiled with oneVPL 2.13 or later headers. It requires a runtime
+supporting API 2.13 or later and a QSV device that supports AI super
+resolution. Set @option{w} and @option{h} to the desired output dimensions.
+Supported scale factors, pixel formats and combinations with other VPP filters
+depend on the implementation.
+When @option{ai_sr} is enabled, @option{scale_mode} is ignored.
+
+@item w
+@item h
+Set the output width and height expressions. @option{w} defaults to @code{cw},
+the width of the input crop area, and @option{h} defaults to @code{w*ch/cw},
+which keeps the aspect ratio of the crop area. Setting only @option{w}
+therefore also changes @option{h}.
+@end table
+
+For example, to upscale a 960x540 NV12 input to 1920x1080:
+@example
+vpp_qsv=ai_sr=1:w=1920:h=1080
+@end example
+
 @section hstack_qsv
 Stack input videos horizontally.
 
@@ -32571,7 +32724,8 @@ do not have exactly the same duration in the first file.
 This filter supports the following commands:
 @table @option
 @item next
-Close the current segment and step to the next one
+Close the current segment and step to the next one.
+Fails if the current segment is the last one.
 @end table
 
 @anchor{ebur128}
@@ -35086,9 +35240,12 @@ For more information about libzmq see:
 The @code{zmq} and @code{azmq} filters work as a libzmq server, which
 receives messages sent through a network interface defined by the
 @option{bind_address} (or the abbreviation "@option{b}") option.
-Default value of this option is @file{tcp://localhost:5555}. You may
+Default value of this option is @file{tcp://127.0.0.1:5555}. You may
 want to alter this value to your needs, but do not forget to escape any
 ':' signs (see @ref{filtergraph escaping}).
+
+Commands are not authenticated, protect a non-loopback
+@option{bind_address} with a firewall.
 
 The received message must be in the form:
 @example
