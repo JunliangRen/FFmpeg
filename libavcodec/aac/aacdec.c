@@ -1152,6 +1152,7 @@ static int decode_audio_specific_config_gb(AACDecContext *ac,
     }
 
     skip_bits_long(gb, i);
+    m4ac->pce = 0;
 
     switch (m4ac->object_type) {
     case AOT_AAC_MAIN:
@@ -2238,6 +2239,7 @@ static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
         push_output_configuration(ac);
         if (hdr_info.chan_config) {
             ac->oc[1].m4ac.chan_config = hdr_info.chan_config;
+            ac->oc[1].m4ac.pce = 0;
             if ((ret = ff_aac_set_default_channel_config(ac, ac->avctx,
                                                          layout_map,
                                                          &layout_map_tags,
